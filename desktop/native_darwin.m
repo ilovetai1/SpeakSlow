@@ -9,7 +9,6 @@
 #import "observation_darwin.h"
 #import "pasteboard_darwin.h"
 #import "shortcut_darwin.h"
-#import "reader_darwin.h"
 #import "subtitles_darwin.h"
 #import "writing_darwin.h"
 #import <AVFoundation/AVFoundation.h>
@@ -19,7 +18,6 @@
 
 void nativeStatus(char *s, int active);
 void nativeNotice(char *s);
-void nativeSpeak(char *s, size_t length);
 static NSString *str(const char *s) {
   return [NSString stringWithUTF8String:s] ?: @"";
 }
@@ -87,7 +85,9 @@ static void setOption(NSString *key, NSString *v) {
 @property BOOL shortcutsLent;
 @property NSWindow *controls;
 @property SSControlsView *panel;
-@property NSString *readingState;
+@property NSWindow *settingsWindow;
+@property SSSettingsView *settings;
+- (void)showSettings:(id)sender;
 @property NSRect lastControlFrame;
 @property NSPopUpButton *terms;
 @property NSTextField *from;
@@ -98,7 +98,6 @@ static void setOption(NSString *key, NSString *v) {
 @property NSArray *captureObservers;
 @property Capture *capture;
 @property dispatch_queue_t samples;
-@property SSReader *reader;
 - (void)updateEscape;
 - (void)cancel:(id)sender;
 @property long long generation;
@@ -119,22 +118,6 @@ static void setOption(NSString *key, NSString *v) {
 @property NSString *preferredTrigger;
 @end
 static Desktop *desk;
-
-// A key event addressed directly to our panel need not pass through Carbon.
-@interface SSControlWindow : NSWindow
-@end
-@implementation SSControlWindow
-- (void)sendEvent:(NSEvent *)event {
-  if (desk.reader.active && event.type == NSEventTypeKeyDown &&
-      event.keyCode == kVK_Escape &&
-      !(event.modifierFlags & (NSEventModifierFlagShift | NSEventModifierFlagControl |
-                               NSEventModifierFlagOption | NSEventModifierFlagCommand))) {
-    [desk cancel:nil];
-    return;
-  }
-  [super sendEvent:event];
-}
-@end
 
 static id focusedElementForPID(AXUIElementRef scope, pid_t expected) {
   if (!scope)
@@ -233,12 +216,6 @@ static NSArray<AVCaptureDevice *> *devices(void) {
   self.menu.delegate = self;
   self.item.menu = self.menu;
   __weak Desktop *owner = self;
-  self.reader = [[SSReader alloc] initWithChange:^(NSString *status) {
-    owner.readingState = status;
-    owner.panel.readingStatus.stringValue = status;
-    owner.panel.stopReadingButton.enabled = owner.reader.active;
-    [owner updateEscape];
-  }];
   self.recordingShortcut =
       [[SSGlobalShortcut alloc] initWithSignature:'SpV3'
                                            action:^{
@@ -285,7 +262,8 @@ static NSArray<AVCaptureDevice *> *devices(void) {
   [NSWorkspace.sharedWorkspace.notificationCenter
       addObserver:self selector:@selector(frontChanged:)
              name:NSWorkspaceDidActivateApplicationNotification object:nil];
-  [self showControls:nil];
+  if ([option(@"show_controls_on_launch") isEqual:@"true"])
+    [self showControls:nil];
 }
 - (void)frontChanged:(NSNotification *)note {
   self.activationCount++;
@@ -305,11 +283,12 @@ static NSArray<AVCaptureDevice *> *devices(void) {
 - (void)shortcutState:(NSString *)error {
   self.state = error ?: (self.shortcutEnabled ? @"就緒" : @"錄音快捷鍵已停用");
   [self.panel showStatus:self.state];
+  self.settings.notice.stringValue = self.state;
   self.panel.shortcutHint.stringValue = [self shortcutInstructions];
-  self.panel.shortcutSwitch.state = self.shortcutEnabled;
-  for (NSMenuItem *item in self.panel.shortcutPicker.itemArray) {
+  self.settings.shortcutSwitch.state = self.shortcutEnabled;
+  for (NSMenuItem *item in self.settings.shortcutPicker.itemArray) {
     if ([item.representedObject isEqual:self.preferredTrigger]) {
-      [self.panel.shortcutPicker selectItem:item];
+      [self.settings.shortcutPicker selectItem:item];
       break;
     }
   }
@@ -374,9 +353,9 @@ static NSArray<AVCaptureDevice *> *devices(void) {
   [self trigger:picker.selectedItem];
 }
 - (void)refreshCopySettings {
-  self.panel.resultCopySettings.title =
+  self.settings.resultCopySettings.title =
       self.resultCopyIssue ? @"複製快捷鍵異常…" : @"複製快捷鍵…";
-  self.panel.resultCopySettings.toolTip =
+  self.settings.resultCopySettings.toolTip =
       self.resultCopyIssue ?: (self.resultCopyEnabled ? self.resultCopyKey : @"複製快捷鍵已停用");
 }
 - (void)reloadCopyShortcut {
@@ -421,7 +400,7 @@ static NSArray<AVCaptureDevice *> *devices(void) {
   [form addSubview:enabled];
   alert.accessoryView = form;
   [alert
-      beginSheetModalForWindow:self.controls
+      beginSheetModalForWindow:self.settingsWindow
              completionHandler:^(NSModalResponse choice) {
                if (self.shortcutsLent || choice != NSAlertFirstButtonReturn)
                  return;
@@ -473,6 +452,12 @@ static NSArray<AVCaptureDevice *> *devices(void) {
   nativeNotice((char *)(issue ?: @"已複製本次辨識結果").UTF8String);
 }
 - (void)windowWillClose:(NSNotification *)notification {
+  if (notification.object == self.settingsWindow) {
+    self.settingsWindow.delegate = nil;
+    self.settingsWindow = nil;
+    self.settings = nil;
+    return;
+  }
   if (notification.object != self.controls)
     return;
   // Do not keep the whole view hierarchy or a second copy of the transcript
@@ -486,45 +471,111 @@ static NSArray<AVCaptureDevice *> *devices(void) {
 - (void)showControls:(id)sender {
   if (!self.controls) {
     self.panel = [[SSControlsView alloc] initWithTarget:self];
-    self.controls = [[SSControlWindow alloc]
+    self.controls = [[NSWindow alloc]
         initWithContentRect:self.panel.bounds
-                  styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
+                  styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable
                     backing:NSBackingStoreBuffered
                       defer:NO];
     self.controls.title = @"SpeakSlow 3 · 語音輸入";
-    char *profilePath = goProfilePath();
-    self.controls.subtitle = str(profilePath).lastPathComponent;
-    free(profilePath);
     self.controls.releasedWhenClosed = NO;
     self.controls.delegate = self;
     self.controls.contentView = self.panel;
-    self.panel.stopReadingButton.enabled = self.reader.active;
-    self.panel.readingStatus.stringValue = self.readingState ?: @"";
-    [self refreshCopySettings];
     self.panel.cancelButton.hidden = !self.busy;
     self.panel.fileResultsButton.hidden = self.busy || !goFileCount();
     [self.panel showStatus:self.state];
     self.panel.shortcutHint.stringValue = [self shortcutInstructions];
-    self.panel.shortcutSwitch.state = self.shortcutEnabled;
-    self.panel.shortcutSwitch.enabled = self.panel.shortcutPicker.enabled =
-        !self.busy && !self.shortcutsLent;
-    self.panel.resultCopySettings.enabled = !self.shortcutsLent;
-    NSPopUpButton *picker = self.panel.shortcutPicker;
-    for (NSArray *row in [SSGlobalShortcut choices]) {
-      [picker addItemWithTitle:row[1]];
-      picker.lastItem.representedObject = row[0];
-      if ([self.preferredTrigger isEqual:row[0]])
-        [picker selectItem:picker.lastItem];
-    }
     if (NSIsEmptyRect(self.lastControlFrame))
       [self.controls center];
     else
       [self.controls setFrame:[self.controls constrainFrameRect:self.lastControlFrame
                                                        toScreen:nil] display:NO];
   }
-  [self refresh:nil];
+  [self applyWindowOptions];
   [self refreshResult];
-  [self.controls orderFront:nil];
+  [self.controls makeKeyAndOrderFront:nil];
+  [NSApp activate];
+}
+- (void)applyWindowOptions {
+  if (!self.controls) return;
+  self.controls.level = [option(@"window_always_on_top") isEqual:@"true"] ?
+      NSFloatingWindowLevel : NSNormalWindowLevel;
+  self.controls.alphaValue = MAX(.3, MIN(1, option(@"window_opacity").doubleValue));
+}
+- (BOOL)windowShouldClose:(NSWindow *)window {
+  if (window == self.controls && !self.terminating &&
+      [option(@"close_to_tray") isEqual:@"false"]) {
+    [NSApp terminate:nil];
+    return NO;
+  }
+  return YES;
+}
+- (void)windowDidMiniaturize:(NSNotification *)note {
+  if (note.object == self.controls && [option(@"minimize_to_tray") isEqual:@"true"])
+    [self.controls close];
+}
+- (void)showSettings:(id)sender {
+  if (!self.settingsWindow) {
+    self.settings = [[SSSettingsView alloc] initWithTarget:self];
+    self.settingsWindow = [[NSWindow alloc] initWithContentRect:self.settings.bounds
+        styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
+        backing:NSBackingStoreBuffered defer:NO];
+    self.settingsWindow.title = @"SpeakSlow 3 · 設定";
+    self.settingsWindow.releasedWhenClosed = NO;
+    self.settingsWindow.delegate = self;
+    self.settingsWindow.contentView = self.settings;
+    [self.settingsWindow center];
+    [self refreshCopySettings];
+    self.settings.shortcutSwitch.state = self.shortcutEnabled;
+    self.settings.shortcutSwitch.enabled = self.settings.shortcutPicker.enabled =
+        !self.busy && !self.shortcutsLent;
+    self.settings.resultCopySettings.enabled = !self.shortcutsLent;
+    NSPopUpButton *picker = self.settings.shortcutPicker;
+    for (NSArray *row in [SSGlobalShortcut choices]) {
+      [picker addItemWithTitle:row[1]];
+      picker.lastItem.representedObject = row[0];
+      if ([self.preferredTrigger isEqual:row[0]])
+        [picker selectItem:picker.lastItem];
+    }
+  }
+  [self refresh:nil];
+  [self.settingsWindow makeKeyAndOrderFront:nil];
+  [NSApp activate];
+}
+- (void)refreshPreferences {
+  if (!self.settings) return;
+  for (NSString *key in self.settings.switches) {
+    NSString *value = option(key);
+    self.settings.switches[key].enabled = value.length > 0;
+    self.settings.switches[key].state = [value isEqual:@"true"];
+    if (!value.length) self.settings.notice.stringValue = @"設定讀取失敗";
+  }
+  NSString *profile = option(@"apple_response_profile");
+  [self.settings.mode selectItemAtIndex:[self.settings.mode indexOfItemWithRepresentedObject:profile]];
+  self.settings.opacity.integerValue = lround(100 * option(@"window_opacity").doubleValue);
+  self.settings.opacityLabel.stringValue = [NSString stringWithFormat:@"%ld%%", (long)self.settings.opacity.integerValue];
+}
+- (void)selectMode:(NSPopUpButton *)picker {
+  setOption(@"apple_response_profile", picker.selectedItem.representedObject);
+  [self refreshPreferences];
+}
+- (void)changeOpacity:(NSSlider *)slider {
+  setOption(@"window_opacity", [@(slider.integerValue / 100.0) stringValue]);
+  [self applyWindowOptions];
+  [self refreshPreferences];
+}
+- (void)changeSetting:(NSButton *)button {
+  NSString *key = button.identifier;
+  if ([key isEqual:@"enable_ai_optimization"] && [option(@"ai_provider") isEqual:@"ollama"]) {
+    if (!self.writing) self.writing = [SSWritingWindow new];
+    [self.writing showOllama:button.state ? @"enable" : @"disable" model:option(@"ai_model")];
+  } else {
+    setOption(key, button.state ? @"true" : @"false");
+  }
+  [self refreshPreferences];
+  [self applyWindowOptions];
+}
+- (void)windowDidBecomeKey:(NSNotification *)note {
+  if (note.object == self.settingsWindow) [self refresh:nil];
 }
 - (void)microphonePermission:(id)sender {
   if ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] ==
@@ -559,7 +610,7 @@ static NSArray<AVCaptureDevice *> *devices(void) {
   if (!self.busy && self.shortcutEnabled &&
       !self.recordingShortcut.activeTrigger)
     [self reloadShortcut];
-  if (self.controls)
+  if (self.settings)
     [self refresh:nil];
 }
 - (void)fillMicrophones:(NSMenu *)menu popup:(BOOL)popup {
@@ -570,7 +621,7 @@ static NSArray<AVCaptureDevice *> *devices(void) {
     [menu addItemWithTitle:@"麥克風設定讀取失敗" action:NULL keyEquivalent:@""]
         .enabled = NO;
     if (popup)
-      self.panel.micNote.stringValue = @"請重新檢查裝置設定";
+      self.settings.micNote.stringValue = @"請重新檢查裝置設定";
     return;
   }
   NSString *saved = str(stored);
@@ -605,19 +656,19 @@ static NSArray<AVCaptureDevice *> *devices(void) {
       note = @"指定裝置未連接，本次錄音將嘗試系統預設。";
   }
   if (popup) {
-    [self.panel.micPicker selectItem:selected];
+    [self.settings.micPicker selectItem:selected];
     // Keep the original choice as a visible placeholder, even without
     // permission.
     if (!selected.representedObject)
       selected.enabled = NO;
-    self.panel.micNote.stringValue = self.captureDescription ?: note;
-    self.panel.micNote.toolTip = self.captureDescription ?: note;
+    self.settings.micNote.stringValue = self.captureDescription ?: note;
+    self.settings.micNote.toolTip = self.captureDescription ?: note;
   } else
     selected.state = NSControlStateValueOn;
 }
 - (void)refreshMicrophones {
-  if (self.panel.micPicker)
-    [self fillMicrophones:self.panel.micPicker.menu popup:YES];
+  if (self.settings.micPicker)
+    [self fillMicrophones:self.settings.micPicker.menu popup:YES];
 }
 - (void)pickedMicrophone:(NSPopUpButton *)picker {
   NSMenuItem *item = picker.selectedItem;
@@ -626,19 +677,20 @@ static NSArray<AVCaptureDevice *> *devices(void) {
 }
 - (void)refreshOutput {
   NSInteger flags = goOutputFlags();
-  self.panel.pasteSwitch.enabled = self.panel.enterSwitch.enabled = flags >= 0;
-  self.panel.pasteSwitch.state = flags >= 0 && (flags & SSOutputPaste);
-  self.panel.enterSwitch.state = flags >= 0 && (flags & SSOutputReturn);
+  self.settings.pasteSwitch.enabled = self.settings.enterSwitch.enabled = flags >= 0;
+  self.settings.pasteSwitch.state = flags >= 0 && (flags & SSOutputPaste);
+  self.settings.enterSwitch.state = flags >= 0 && (flags & SSOutputReturn);
   if (flags < 0)
     nativeNotice("無法讀取輸入設定");
 }
 - (void)outputChanged:(NSButton *)button {
-  setOption(button == self.panel.pasteSwitch ? @"paste_after_transcription"
+  setOption(button == self.settings.pasteSwitch ? @"paste_after_transcription"
                                        : @"auto_enter_after_paste",
             button.state ? @"true" : @"false");
   [self refreshOutput];
 }
 - (void)refresh:(id)sender {
+  [self refreshPreferences];
   [self refreshOutput];
   if (sender && !self.busy) {
     [self reloadShortcut];
@@ -659,7 +711,7 @@ static NSArray<AVCaptureDevice *> *devices(void) {
   default:
     break;
   }
-  [self.panel showMicrophoneAccess:mic accessibility:AXIsProcessTrusted()];
+  [self.settings showMicrophoneAccess:mic accessibility:AXIsProcessTrusted()];
 }
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)app
                     hasVisibleWindows:(BOOL)flag {
@@ -684,64 +736,16 @@ static NSArray<AVCaptureDevice *> *devices(void) {
   [self add:@"開始／停止錄音" action:@selector(toggle:) value:nil menu:m];
   if (self.busy)
     [self add:@"取消錄音　Esc" action:@selector(cancel:) value:nil menu:m];
-  [self add:@"資料匯入" action:@selector(showImporter:) value:nil menu:m];
-  [self add:@"寫作設定" action:@selector(showWriting:) value:nil menu:m];
-  [self add:@"設定潤稿服務…" action:@selector(provider:) value:nil menu:m];
-  [self add:@"編輯替換字典…" action:@selector(dictionary:) value:nil menu:m];
-  [self add:@"自訂語音符號…" action:@selector(emojiAliases:) value:nil menu:m];
+  [m addItem:NSMenuItem.separatorItem];
   [self add:@"字幕匯出" action:@selector(showSubtitles:) value:nil menu:m];
   [self add:@"轉錄音檔…" action:@selector(openAudio:) value:nil menu:m];
   [self add:@"音檔處理結果" action:@selector(showFileResults:) value:nil menu:m];
   [self add:@"複製本次辨識結果" action:@selector(copyResult:) value:nil menu:m];
   [self add:@"歷史紀錄" action:@selector(history:) value:nil menu:m];
   [self add:@"重新辨識上次中斷錄音" action:@selector(retry:) value:nil menu:m];
-  [self add:@"檢查台灣中文語音資產"
-      action:@selector(probeAssets:)
-       value:nil
-        menu:m];
-  [self add:@"下載台灣中文語音資產"
-      action:@selector(installAssets:)
-       value:nil
-        menu:m];
-  [self add:@"朗讀選取文字" action:@selector(readSelection:) value:nil menu:m];
-  [self add:@"朗讀最新一筆" action:@selector(read:) value:nil menu:m];
-  if (self.reader.active)
-    [self add:@"停止朗讀" action:@selector(stopReading:) value:nil menu:m];
-  NSMenu *triggers = [[NSMenu alloc] init];
-  [self add:@"錄音快捷鍵" action:NULL value:nil menu:m];
-  m.itemArray.lastObject.submenu = triggers;
-  NSString *configured = self.preferredTrigger;
-  [self add:@"啟用錄音快捷鍵"
-      action:@selector(toggleShortcutEnabled:)
-       value:nil
-        menu:triggers];
-  triggers.itemArray.lastObject.state = self.shortcutEnabled;
-  for (NSArray *row in [SSGlobalShortcut choices]) {
-    [self add:row[1] action:@selector(trigger:) value:row[0] menu:triggers];
-    triggers.itemArray.lastObject.state = [configured isEqual:row[0]];
-  }
-  NSMenu *d = [[NSMenu alloc] init];
-  [self add:@"麥克風" action:NULL value:nil menu:m];
-  m.itemArray.lastObject.submenu = d;
-  [self fillMicrophones:d popup:NO];
-  NSMenu *p = [[NSMenu alloc] init];
-  [self add:@"Apple 語音模式" action:NULL value:nil menu:m];
-  m.itemArray.lastObject.submenu = p;
-  for (NSString *profile in @[ @"accurate", @"responsive", @"dictation" ]) {
-    [self add:profile action:@selector(profile:) value:profile menu:p];
-    p.itemArray.lastObject.state =
-        [option(@"apple_response_profile") isEqual:profile];
-  }
-  for (NSArray *setting in @[
-         @[ @"自動潤稿", @"enable_ai_optimization" ],
-         @[ @"辨識文字轉為台灣繁體", @"convert_transcription" ],
-         @[ @"保存錄音", @"save_audio" ],
-         @[ @"輸入到目標欄位", @"paste_after_transcription" ],
-         @[ @"輸入後按 Enter 送出", @"auto_enter_after_paste" ]
-       ]) {
-    [self add:setting[0] action:@selector(setting:) value:setting[1] menu:m];
-    m.itemArray.lastObject.state = [option(setting[1]) isEqual:@"true"];
-  }
+  [m addItem:NSMenuItem.separatorItem];
+  [self add:@"設定…" action:@selector(showSettings:) value:nil menu:m];
+  m.itemArray.lastObject.keyEquivalent = @",";
   [self add:@"結束 SpeakSlow 3" action:@selector(quit:) value:nil menu:m];
 }
 - (void)showSubtitles:(id)sender {
@@ -963,12 +967,9 @@ static NSArray<AVCaptureDevice *> *devices(void) {
     }
   }
 }
-- (void)stopReading:(id)sender {
-  [self.reader stop];
-}
 - (void)updateEscape {
   BOOL needed = self.keyboardReady && !self.shortcutsLent && !self.terminating &&
-                (self.busy || self.reader.active);
+                self.busy;
   if (needed && !self.escape) {
     EventHotKeyRef key = NULL;
     if (registerKey(kVK_Escape, 0, 2, &key) == noErr) self.escape = key;
@@ -978,25 +979,12 @@ static NSArray<AVCaptureDevice *> *devices(void) {
   }
 }
 - (void)cancel:(id)sender {
-  [self.reader stop];
   SSStopCorrection();
   goCancel();
 }
 - (void)device:(NSMenuItem *)i {
   setOption(@"v3_microphone_uid", i.representedObject);
   [self refreshMicrophones];
-}
-- (void)profile:(NSMenuItem *)i {
-  setOption(@"apple_response_profile", i.representedObject);
-}
-- (void)setting:(NSMenuItem *)i {
-  if ([i.representedObject isEqual:@"enable_ai_optimization"] && [option(@"ai_provider") isEqual:@"ollama"]) {
-    if (!self.writing) self.writing=[SSWritingWindow new];
-    [self.writing showOllama:i.state?@"disable":@"enable" model:option(@"ai_model")];
-    return;
-  }
-  setOption(i.representedObject, i.state ? @"false" : @"true");
-  [self refreshOutput];
 }
 - (void)history:(id)sender {
   if (!self.history)
@@ -1012,30 +1000,9 @@ static NSArray<AVCaptureDevice *> *devices(void) {
 - (void)installAssets:(id)sender {
   goSpeechAssets(1);
 }
-- (void)readSelection:(id)sender {
-  id element = focused(NSWorkspace.sharedWorkspace.frontmostApplication);
-  if (!element) {
-    nativeNotice("無法取得選取文字，請確認焦點與輔助使用權限");
-    return;
-  }
-  CFTypeRef selection = NULL;
-  AXError e = AXUIElementCopyAttributeValue(
-      (__bridge AXUIElementRef)element, kAXSelectedTextAttribute, &selection);
-  id value = CFBridgingRelease(selection);
-  if (e != kAXErrorSuccess || ![value isKindOfClass:NSString.class] ||
-      ![value length]) {
-    nativeNotice("目標欄位沒有可朗讀的選取文字");
-    return;
-  }
-  [self.reader read:value];
-}
-- (void)read:(id)sender {
-  goReadLatest();
-}
 - (NSApplicationTerminateReply)applicationShouldTerminate:
     (NSApplication *)sender {
   self.terminating = YES;
-  [self.reader stop];
   [self updateEscape];
   SSStopCorrection();
   BOOL pending = goBeginShutdown() != 0;
@@ -1162,8 +1129,8 @@ static NSArray<AVCaptureDevice *> *devices(void) {
   self.captureDescription =
       [NSString stringWithFormat:@"本次使用 %@。變更輸入裝置將於下次錄音生效。",
                                  input.device.localizedName];
-  self.panel.micNote.stringValue = self.captureDescription;
-  self.panel.micNote.toolTip = self.captureDescription;
+  self.settings.micNote.stringValue = self.captureDescription;
+  self.settings.micNote.toolTip = self.captureDescription;
   nativeStatus(fallback ? "錄音中 · 改用系統預設"
                         : (legacy ? "錄音中 · 系統預設" : "錄音中"),
                1);
@@ -1219,6 +1186,7 @@ void nativeNotice(char *s) {
   NSString *message = str(s);
   dispatch_async(dispatch_get_main_queue(), ^{
     [desk.panel showStatus:message];
+    desk.settings.notice.stringValue = message;
     desk.item.button.toolTip = message;
     if (!desk.busy)
       desk.state = message;
@@ -1242,8 +1210,8 @@ void nativeStatus(char *s, int active) {
     [desk.history jobState:text active:active != 0];
     desk.panel.cancelButton.hidden = !active;
     [desk.panel showStatus:text];
-    desk.panel.shortcutSwitch.enabled = !active && !desk.shortcutsLent;
-    desk.panel.shortcutPicker.enabled = !active && !desk.shortcutsLent;
+    desk.settings.shortcutSwitch.enabled = !active && !desk.shortcutsLent;
+    desk.settings.shortcutPicker.enabled = !active && !desk.shortcutsLent;
     desk.item.button.toolTip = text;
     [desk updateEscape];
     if (active) {
@@ -1553,10 +1521,9 @@ NSString *SSYieldProfileShortcuts(void) {
   }
   SSStopCorrection();
   desk.shortcutsLent = YES;
-  [desk.reader stop];
   [desk updateEscape];
-  desk.panel.shortcutSwitch.enabled = desk.panel.shortcutPicker.enabled =
-      desk.panel.resultCopySettings.enabled = NO;
+  desk.settings.shortcutSwitch.enabled = desk.settings.shortcutPicker.enabled =
+      desk.settings.resultCopySettings.enabled = NO;
   [desk shortcutState:@"另一個候選使用快捷鍵"];
   return nil;
 }
@@ -1565,8 +1532,8 @@ void SSResumeProfileShortcuts(void) {
     return;
   desk.shortcutsLent = NO;
   [desk updateEscape];
-  desk.panel.shortcutSwitch.enabled = desk.panel.shortcutPicker.enabled = !desk.busy;
-  desk.panel.resultCopySettings.enabled = YES;
+  desk.settings.shortcutSwitch.enabled = desk.settings.shortcutPicker.enabled = !desk.busy;
+  desk.settings.resultCopySettings.enabled = YES;
   NSString *activeState = desk.busy ? desk.state : nil;
   [desk reloadShortcut];
   [desk reloadCopyShortcut];
@@ -1634,8 +1601,4 @@ void nativeHistoryPage(long long revision, char *json) {
   dispatch_async(dispatch_get_main_queue(), ^{
     [desk.history receivedPage:value revision:revision];
   });
-}
-void nativeSpeak(char *s, size_t length) {
-  NSString *text = [[NSString alloc] initWithBytes:s length:length encoding:NSUTF8StringEncoding];
-  [desk.reader read:text];
 }

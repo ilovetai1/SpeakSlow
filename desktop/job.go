@@ -12,12 +12,13 @@ import (
 )
 
 type options struct {
-	stoppedBundle                 func() string
-	words                         vocabulary
-	converter                     *textConverter
-	language                      string
-	convertTraditional, fileInput bool
-	profile                       string
+	stoppedBundle                  func() string
+	words                          vocabulary
+	converter                      *textConverter
+	language                       string
+	convertTraditional, fileInput  bool
+	autoLineBreak, autoFormatLists bool
+	profile                        string
 	outputSettings
 	save                              bool
 	mic                               string
@@ -47,7 +48,7 @@ func (s *store) options() (options, error) {
 	o.save = true
 	o.outputMode = "fast"
 	o.instruction = polishInstruction
-	for k, v := range map[string]any{"save_audio": &o.save, "enable_ai_optimization": &o.polish, "apple_polishing_output_mode": &o.outputMode, "transcript_polishing_prompt": &o.instruction} {
+	for k, v := range map[string]any{"auto_line_break": &o.autoLineBreak, "auto_format_lists": &o.autoFormatLists, "save_audio": &o.save, "enable_ai_optimization": &o.polish, "apple_polishing_output_mode": &o.outputMode, "transcript_polishing_prompt": &o.instruction} {
 		if err := s.setting(k, v); err != nil {
 			return o, err
 		}
@@ -189,6 +190,9 @@ func (s *store) run(ctx context.Context, resources, id string, o options, ready 
 		recognized.text, e = apple.finish()
 		apple.close()
 		recognized.raw = recognized.text
+		if o.autoLineBreak && !o.fileInput {
+			recognized.text = apple.joinPassages(true)
+		}
 	} else {
 		recognized, e = recognizeSherpa(ctx, resources, p.path)
 	}

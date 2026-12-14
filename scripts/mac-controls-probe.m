@@ -10,7 +10,7 @@ static void require(BOOL ok, NSString *what) {
   }
 }
 
-static void preview(SSControlsView *view, NSString *directory, NSString *name) {
+static void preview(NSView *view, NSString *directory, NSString *name) {
   if (!directory)
     return;
   [view layoutSubtreeIfNeeded];
@@ -41,12 +41,12 @@ static void exercise(NSString *appearance, NSString *directory) {
     [view showStatus:@"就緒"];
     view.shortcutHint.stringValue =
         @"在輸入欄按 Control + Option + 空白鍵 錄音／定稿，Esc 取消。";
-    view.shortcutSwitch.state = NSControlStateValueOn;
-    view.pasteSwitch.state = NSControlStateValueOn;
-    view.stopReadingButton.enabled = NO;
-    [view.shortcutPicker addItemWithTitle:@"Control + Option + 空白鍵"];
-    [view.micPicker addItemWithTitle:@"系統預設"];
-    [view showMicrophoneAccess:@"已允許" accessibility:YES];
+    SSSettingsView *settings = [[SSSettingsView alloc] initWithTarget:NSApp];
+    settings.shortcutSwitch.state = NSControlStateValueOn;
+    settings.pasteSwitch.state = NSControlStateValueOn;
+    [settings.shortcutPicker addItemWithTitle:@"Control + Option + 空白鍵"];
+    [settings.micPicker addItemWithTitle:@"系統預設"];
+    [settings showMicrophoneAccess:@"已允許" accessibility:YES];
     [view showResult:@"" provisional:NO];
     NSButton *copyButton = nil;
     NSMutableSet *actions = [NSMutableSet set];
@@ -64,7 +64,11 @@ static void exercise(NSString *appearance, NSString *directory) {
       }
     }
     require(copyButton && !copyButton.enabled, @"empty copy");
-    require(actions.count == 18,
+    require([actions containsObject:@"showSettings:"] &&
+            ![actions containsObject:@"read:"] &&
+            ![actions containsObject:@"outputChanged:"], @"minimal controls");
+    require(settings.switches.count >= 8 && settings.mode.numberOfItems == 3, @"preferences");
+    require(actions.count == 6,
             [NSString stringWithFormat:@"actions: %@", actions]);
     preview(view, directory,
             [appearance stringByAppendingString:@"-ready.png"]);
@@ -81,12 +85,26 @@ static void exercise(NSString *appearance, NSString *directory) {
     require(copyButton.enabled && scroll == view.subviews.lastObject, @"reuse");
     view.fileResultsButton.hidden = NO;
     [view showStatus:@"音檔已存入歷史"];
-    view.micNote.stringValue = @"指定裝置未連接，本次錄音將嘗試系統預設。";
-    [view showMicrophoneAccess:@"待詢問" accessibility:NO];
+    settings.micNote.stringValue = @"指定裝置未連接，本次錄音將嘗試系統預設。";
+    [settings showMicrophoneAccess:@"待詢問" accessibility:NO];
     preview(view, directory,
             [appearance stringByAppendingString:@"-result.png"]);
     [view showResult:@"" provisional:NO];
     require(!scroll.superview && !copyButton.enabled, @"discard stale result");
+    [window setContentSize:settings.bounds.size];
+    window.contentView = settings;
+    NSTabView *tabs = (NSTabView *)settings.subviews.firstObject;
+    require(tabs.numberOfTabViewItems == 5, @"settings navigation");
+    for (NSTabViewItem *tab in tabs.tabViewItems) {
+      [tabs selectTabViewItem:tab];
+      [settings layoutSubtreeIfNeeded];
+      for (NSView *v in tab.view.subviews) {
+        require(NSContainsRect(tab.view.bounds,v.frame), @"settings clipped");
+        if ([v isKindOfClass:NSControl.class] && ![v isKindOfClass:NSTextField.class])
+          require([(NSControl *)v action] && [(NSControl *)v target] == NSApp, @"settings action");
+      }
+      preview(settings, directory, [NSString stringWithFormat:@"%@-%@.png",appearance,tab.label]);
+    }
     [window close];
   }
 }

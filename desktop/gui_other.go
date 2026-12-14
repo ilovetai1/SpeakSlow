@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/app"
@@ -289,30 +288,6 @@ func desktopUI(s *store, resources string) error {
 			}
 		}
 	}
-	var stopSpeech context.CancelFunc
-	readAloud := func() {
-		if stopSpeech != nil {
-			stopSpeech()
-			return
-		}
-		text, e := s.latest()
-		if e != nil || text == "" {
-			title.SetText("沒有可朗讀的歷史")
-			return
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
-		stopSpeech = cancel
-		go func() {
-			e := speakLocal(ctx, text)
-			fyne.Do(func() {
-				if e != nil && ctx.Err() == nil {
-					title.SetText("系統朗讀無法使用")
-				}
-				cancel()
-				stopSpeech = nil
-			})
-		}()
-	}
 	editDictionary := func() {
 		entries, e := s.entries()
 		if e != nil {
@@ -348,15 +323,12 @@ func desktopUI(s *store, resources string) error {
 			}
 		}, w)
 	}
-	toolbar := container.NewVBox(title, hint, container.NewHBox(widget.NewButton("開始／停止", toggle), widget.NewButton("取消", cancelRecording)), container.NewHBox(save, paste), container.NewHBox(widget.NewButton("編輯字典", editDictionary), widget.NewButton("朗讀／停止", readAloud)), container.NewBorder(nil, nil, nil, widget.NewButton("更新裝置", listDevices), mic))
+	toolbar := container.NewVBox(title, hint, container.NewHBox(widget.NewButton("開始／停止", toggle), widget.NewButton("取消", cancelRecording)), container.NewHBox(save, paste), container.NewHBox(widget.NewButton("編輯字典", editDictionary)), container.NewBorder(nil, nil, nil, widget.NewButton("更新裝置", listDevices), mic))
 	listDevices()
 	refresh()
 	w.SetContent(container.NewBorder(toolbar, nil, nil, nil, history))
 	w.Resize(fyne.NewSize(540, 420))
 	quit := func() {
-		if stopSpeech != nil {
-			stopSpeech()
-		}
 		if active != nil {
 			quitting = true
 			active.cancel(errors.New("shutdown"))

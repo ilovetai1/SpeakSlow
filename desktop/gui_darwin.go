@@ -16,7 +16,6 @@ void nativeResultChanged(void);
 void nativeFileQueueChanged(void);
 int nativeBaseline(long long,char*,size_t,char**);
 void nativeFinish(long long,char*,size_t,int,char*);
-void nativeSpeak(char*,size_t);
 void nativeHistoryPage(long long,char*);
 void nativeHistoryPreview(char*,char*);
 */
@@ -29,6 +28,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"sync"
 	"unsafe"
 )
@@ -576,6 +576,21 @@ func goSaveRecordingShortcut(trigger *C.char, enabled C.int) C.int {
 
 //export goOption
 func goOption(k *C.char) *C.char {
+	key := C.GoString(k)
+	switch key {
+	case "show_controls_on_launch", "window_always_on_top", "close_to_tray", "minimize_to_tray", "auto_line_break", "auto_format_lists":
+		value := key == "close_to_tray" || key == "minimize_to_tray"
+		if err := ui.db.setting(key, &value); err != nil {
+			return C.CString("")
+		}
+		return C.CString(strconv.FormatBool(value))
+	case "window_opacity":
+		value := 1.0
+		if err := ui.db.setting(key, &value); err != nil {
+			return C.CString("")
+		}
+		return C.CString(strconv.FormatFloat(value, 'f', -1, 64))
+	}
 	o, e := ui.db.options()
 	if e != nil {
 		return C.CString("")
@@ -624,8 +639,16 @@ func goOption(k *C.char) *C.char {
 func goSet(key, value *C.char) {
 	k, v := C.GoString(key), C.GoString(value)
 	var x any = v
-	if k == "auto_enter_after_paste" || k == "paste_after_transcription" || k == "save_audio" || k == "enable_ai_optimization" || k == "convert_transcription" {
+	switch k {
+	case "auto_enter_after_paste", "paste_after_transcription", "save_audio", "enable_ai_optimization", "convert_transcription", "show_controls_on_launch", "window_always_on_top", "close_to_tray", "minimize_to_tray", "auto_line_break", "auto_format_lists":
 		x = v == "true"
+	case "window_opacity":
+		n, err := strconv.ParseFloat(v, 64)
+		if err != nil || !(n >= 0.3 && n <= 1) {
+			notice("透明度設定無效")
+			return
+		}
+		x = n
 	}
 	if e := ui.db.set(k, x); e != nil {
 		notice("設定儲存失敗")
@@ -995,16 +1018,6 @@ func goChangeDictionary(action, data *C.char) *C.char {
 	default:
 		return C.CString("字典未儲存，請檢查資料與儲存空間")
 	}
-}
-
-//export goReadLatest
-func goReadLatest() {
-	s, e := ui.db.latest()
-	if e != nil {
-		notice("歷史讀取失敗")
-		return
-	}
-	withString(s, func(p *C.char) { C.nativeSpeak(p, C.size_t(len(s))) })
 }
 
 //export goLearningRows

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -125,5 +126,44 @@ func (s *store) finalizeASR(resources, text string, o options) (string, error) {
 	if o.fileInput && o.convertTraditional && o.language == "zh-TW" {
 		text = strings.ReplaceAll(text, "賬", "帳")
 	}
+	if o.autoFormatLists && !o.fileInput {
+		text = formatSpokenList(text)
+	}
 	return s.replaceWords(text, o.words)
+}
+
+var spokenOrdinal = regexp.MustCompile("第[一二三四五六七八九十]")
+var listPrefix = regexp.MustCompile("^(?:個|點|項|步)?(?:就是|是|為)?[，,、：:。　 ]*")
+
+// Keep ordinary ordinals intact unless the speaker dictated a sequence.
+func formatSpokenList(text string) string {
+	markers := spokenOrdinal.FindAllStringIndex(text, -1)
+	digits := []rune("一二三四五六七八九十")
+	if len(markers) < 2 || len(markers) > len(digits) {
+		return text
+	}
+	intro := strings.TrimRight(strings.TrimSpace(text[:markers[0][0]]), "，,、：:；; 。　")
+	lines := []string{}
+	if intro != "" {
+		lines = append(lines, intro+"：")
+	}
+	for i, m := range markers {
+		if text[m[0]:m[1]] != "第"+string(digits[i]) {
+			return text
+		}
+		end := len(text)
+		if i+1 < len(markers) {
+			end = markers[i+1][0]
+		}
+		body := strings.TrimSpace(text[m[1]:end])
+		if body == "" || strings.ContainsRune("次名件天章節週年月季版屆期順位場回", []rune(body)[0]) {
+			return text
+		}
+		body = strings.Trim(listPrefix.ReplaceAllString(body, ""), "。，,、；;　 \n")
+		if body == "" {
+			return text
+		}
+		lines = append(lines, strconv.Itoa(i+1)+". "+body)
+	}
+	return strings.Join(lines, "\n")
 }

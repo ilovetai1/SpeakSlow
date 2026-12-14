@@ -5,8 +5,17 @@
 @property(nonatomic, readonly) NSTextField *shortcutHint;
 @property(nonatomic, readonly) NSButton *cancelButton;
 @property(nonatomic, readonly) NSButton *fileResultsButton;
-@property(nonatomic, readonly) NSTextField *readingStatus;
-@property(nonatomic, readonly) NSButton *stopReadingButton;
+- (instancetype)initWithTarget:(id)target;
+- (void)showStatus:(NSString *)status;
+- (void)showResult:(NSString *)text provisional:(BOOL)provisional;
+@end
+
+@interface SSSettingsView : NSView
+@property(nonatomic, readonly) NSPopUpButton *mode;
+@property(nonatomic, readonly) NSDictionary<NSString *, NSButton *> *switches;
+@property(nonatomic, readonly) NSSlider *opacity;
+@property(nonatomic, readonly) NSTextField *opacityLabel;
+@property(nonatomic, readonly) NSTextField *notice;
 @property(nonatomic, readonly) NSButton *resultCopySettings;
 @property(nonatomic, readonly) NSButton *pasteSwitch;
 @property(nonatomic, readonly) NSButton *enterSwitch;
@@ -16,7 +25,5 @@
 @property(nonatomic, readonly) NSTextField *micNote;
 
 - (instancetype)initWithTarget:(id)target;
-- (void)showStatus:(NSString *)status;
-- (void)showResult:(NSString *)text provisional:(BOOL)provisional;
 - (void)showMicrophoneAccess:(NSString *)microphone accessibility:(BOOL)trusted;
 @end

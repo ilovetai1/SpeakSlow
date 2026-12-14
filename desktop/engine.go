@@ -276,17 +276,22 @@ func (a *appleEngine) finish() (string, error) {
 	}
 	return a.transcript(), nil
 }
-func (a *appleEngine) transcript() string {
+func (a *appleEngine) transcript() string { return a.joinPassages(false) }
+func (a *appleEngine) joinPassages(breaks bool) string {
+	var previousEnd float64
 	var out strings.Builder
 	var last byte
 	for _, p := range a.parts {
 		if len(p.Text) == 0 {
 			continue
 		}
-		if asciiWord(last) && asciiWord(p.Text[0]) {
+		if breaks && out.Len() > 0 && p.Start-previousEnd >= 1.1 {
+			out.WriteByte('\n')
+		} else if asciiWord(last) && asciiWord(p.Text[0]) {
 			out.WriteByte(' ')
 		}
 		out.WriteString(p.Text)
+		previousEnd = p.End
 		last = p.Text[len(p.Text)-1]
 	}
 	return strings.TrimSpace(out.String())
