@@ -1,0 +1,1641 @@
+#import "_cgo_export.h"
+#import "controls_darwin.h"
+#import "file_queue_darwin.h"
+#import "history_darwin.h"
+#import "import_darwin.h"
+#import "indicator_darwin.h"
+#import "microphone_darwin.h"
+#import "output_darwin.h"
+#import "observation_darwin.h"
+#import "pasteboard_darwin.h"
+#import "shortcut_darwin.h"
+#import "reader_darwin.h"
+#import "subtitles_darwin.h"
+#import "writing_darwin.h"
+#import <AVFoundation/AVFoundation.h>
+#import <AudioToolbox/AudioToolbox.h>
+#import <Carbon/Carbon.h>
+#import <Cocoa/Cocoa.h>
+
+void nativeStatus(char *s, int active);
+void nativeNotice(char *s);
+void nativeSpeak(char *s, size_t length);
+static NSString *str(const char *s) {
+  return [NSString stringWithUTF8String:s] ?: @"";
+}
+static NSString *option(NSString *key) {
+  char *p = goOption((char *)key.UTF8String);
+  NSString *s = str(p);
+  free(p);
+  return s;
+}
+static void setOption(NSString *key, NSString *v) {
+  goSet((char *)key.UTF8String, (char *)v.UTF8String);
+}
+
+@interface Capture : NSObject <AVCaptureAudioDataOutputSampleBufferDelegate>
+@property long long job;
+@end
+@implementation Capture
+- (void)captureOutput:(AVCaptureOutput *)out
+    didOutputSampleBuffer:(CMSampleBufferRef)b
+           fromConnection:(AVCaptureConnection *)c {
+  const AudioStreamBasicDescription *f =
+      CMAudioFormatDescriptionGetStreamBasicDescription(
+          CMSampleBufferGetFormatDescription(b));
+  CMBlockBufferRef block = CMSampleBufferGetDataBuffer(b);
+  if (!f || !block || f->mFormatID != kAudioFormatLinearPCM ||
+      f->mSampleRate != 16000 || f->mChannelsPerFrame != 1 ||
+      f->mBitsPerChannel != 16 ||
+      !(f->mFormatFlags & kAudioFormatFlagIsSignedInteger) ||
+      (f->mFormatFlags & kAudioFormatFlagIsBigEndian)) {
+    goFail(self.job, "audio_format");
+    return;
+  }
+  size_t length = CMBlockBufferGetDataLength(block);
+  if (length % 2) {
+    goFail(self.job, "audio_format");
+    return;
+  }
+  uint8_t bytes[3200];
+  for (size_t at = 0; at < length;) {
+    size_t n = MIN(sizeof(bytes), length - at);
+    if (CMBlockBufferCopyDataBytes(block, at, n, bytes) !=
+        kCMBlockBufferNoErr) {
+      goFail(self.job, "audio_format");
+      return;
+    }
+    goPCM(self.job, bytes, (int)n);
+    at += n;
+  }
+}
+@end
+
+@interface Desktop
+    : NSObject <NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate>
+@property NSStatusItem *item;
+@property NSMenu *menu;
+@property NSString *state;
+@property SSWorkIndicator *indicator;
+@property SSPasteboardDelivery *pasteDelivery;
+@property BOOL terminating;
+@property BOOL restoreFailedDuringQuit;
+@property SSHistoryWindow *history;
+@property SSSubtitleWindow *subtitles;
+@property SSWritingWindow *writing;
+@property SSImportWindow *importer;
+@property BOOL shortcutsLent;
+@property NSWindow *controls;
+@property SSControlsView *panel;
+@property NSString *readingState;
+@property NSRect lastControlFrame;
+@property NSPopUpButton *terms;
+@property NSTextField *from;
+@property NSTextField *to;
+@property SSFileQueueWindow *fileResults;
+@property AVCaptureSession *session;
+@property NSString *captureDescription;
+@property NSArray *captureObservers;
+@property Capture *capture;
+@property dispatch_queue_t samples;
+@property SSReader *reader;
+- (void)updateEscape;
+- (void)cancel:(id)sender;
+@property long long generation;
+@property long long verifiedInputGeneration;
+@property NSRunningApplication *target;
+@property id focus;
+@property NSUInteger activationCount;
+@property BOOL busy;
+@property EventHotKeyRef escape;
+@property SSGlobalShortcut *recordingShortcut;
+@property SSGlobalShortcut *resultCopyShortcut;
+@property NSString *resultCopyKey;
+@property BOOL resultCopyEnabled;
+@property NSString *resultCopyIssue;
+- (void)copyResult:(id)sender;
+@property BOOL keyboardReady;
+@property BOOL shortcutEnabled;
+@property NSString *preferredTrigger;
+@end
+static Desktop *desk;
+
+// A key event addressed directly to our panel need not pass through Carbon.
+@interface SSControlWindow : NSWindow
+@end
+@implementation SSControlWindow
+- (void)sendEvent:(NSEvent *)event {
+  if (desk.reader.active && event.type == NSEventTypeKeyDown &&
+      event.keyCode == kVK_Escape &&
+      !(event.modifierFlags & (NSEventModifierFlagShift | NSEventModifierFlagControl |
+                               NSEventModifierFlagOption | NSEventModifierFlagCommand))) {
+    [desk cancel:nil];
+    return;
+  }
+  [super sendEvent:event];
+}
+@end
+
+static id focusedElementForPID(AXUIElementRef scope, pid_t expected) {
+  if (!scope)
+    return nil;
+  CFTypeRef raw = NULL;
+  AXError error = AXUIElementCopyAttributeValue(scope, kAXFocusedUIElementAttribute, &raw);
+  CFRelease(scope);
+  id value = CFBridgingRelease(raw);
+  pid_t owner = 0;
+  if (error != kAXErrorSuccess || !value ||
+      CFGetTypeID((__bridge CFTypeRef)value) != AXUIElementGetTypeID() ||
+      AXUIElementGetPid((__bridge AXUIElementRef)value, &owner) != kAXErrorSuccess ||
+      owner != expected)
+    return nil;
+  return value;
+}
+
+static id focused(NSRunningApplication *app) {
+  if (!app || app.terminated || !AXIsProcessTrusted())
+    return nil;
+  pid_t pid = app.processIdentifier;
+  NSWorkspace *workspace = NSWorkspace.sharedWorkspace;
+  if (pid <= 0 || workspace.frontmostApplication.processIdentifier != pid)
+    return nil;
+  id element = focusedElementForPID(AXUIElementCreateApplication(pid), pid);
+  // Some apps don't publish focus on their application root. Accept system
+  // focus only if it belongs to the same, still foreground process.
+  if (!element && workspace.frontmostApplication.processIdentifier == pid)
+    element = focusedElementForPID(AXUIElementCreateSystemWide(), pid);
+  return workspace.frontmostApplication.processIdentifier == pid ? element : nil;
+}
+// Electron may not publish its web editor until assistive technology
+// requests the accessibility tree. Start that work before the hotkey.
+static void prepareComposer(NSRunningApplication *app) {
+  if (![app.bundleIdentifier isEqualToString:@"com.openai.codex"] ||
+      app.terminated || !AXIsProcessTrusted() ||
+      NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != app.processIdentifier)
+    return;
+  NSInteger flags = goOutputFlags();
+  if (flags < 0 || !(flags & SSOutputPaste))
+    return;
+  AXUIElementRef root = AXUIElementCreateApplication(app.processIdentifier);
+  if (!root)
+    return;
+  // This is a hint only. The actual focused element is still required.
+  AXUIElementSetAttributeValue(root, CFSTR("AXManualAccessibility"), kCFBooleanTrue);
+  CFRelease(root);
+}
+
+static OSStatus pressed(EventHandlerCallRef next, EventRef event, void *data) {
+  EventHotKeyID key = {0};
+  GetEventParameter(event, kEventParamDirectObject, typeEventHotKeyID, NULL,
+                    sizeof(key), NULL, &key);
+  BOOL down = GetEventKind(event) == kEventHotKeyPressed;
+  if (key.signature == 'SpCp')
+    return [desk.resultCopyShortcut carbonEvent:key.id
+                                  pressed:down
+                                     time:GetEventTime(event)]
+               ? noErr
+               : eventNotHandledErr;
+  if (key.signature != 'SpV3')
+    return eventNotHandledErr;
+  if (key.id == 2) {
+    if (down) [desk cancel:nil];
+    return noErr;
+  }
+  return [desk.recordingShortcut carbonEvent:key.id
+                                     pressed:down
+                                        time:GetEventTime(event)]
+             ? noErr
+             : eventNotHandledErr;
+}
+static OSStatus registerKey(UInt32 key, UInt32 mods, int ident,
+                            EventHotKeyRef *ref) {
+  return RegisterEventHotKey(key, mods, (EventHotKeyID){'SpV3', ident},
+                             GetApplicationEventTarget(), 0, ref);
+}
+static NSArray<AVCaptureDevice *> *devices(void) {
+  return [AVCaptureDeviceDiscoverySession
+             discoverySessionWithDeviceTypes:@[
+               AVCaptureDeviceTypeMicrophone, AVCaptureDeviceTypeExternal
+             ]
+                                   mediaType:AVMediaTypeAudio
+                                    position:AVCaptureDevicePositionUnspecified]
+      .devices;
+}
+@implementation Desktop
+- (void)applicationDidFinishLaunching:(NSNotification *)n {
+  self.state = @"就緒";
+  self.samples = dispatch_queue_create("com.speakslow.candidate.capture",
+                                       DISPATCH_QUEUE_SERIAL);
+  self.item = [[NSStatusBar systemStatusBar]
+      statusItemWithLength:NSVariableStatusItemLength];
+  self.item.button.title = @"聲慢³";
+  self.menu = [[NSMenu alloc] init];
+  self.menu.delegate = self;
+  self.item.menu = self.menu;
+  __weak Desktop *owner = self;
+  self.reader = [[SSReader alloc] initWithChange:^(NSString *status) {
+    owner.readingState = status;
+    owner.panel.readingStatus.stringValue = status;
+    owner.panel.stopReadingButton.enabled = owner.reader.active;
+    [owner updateEscape];
+  }];
+  self.recordingShortcut =
+      [[SSGlobalShortcut alloc] initWithSignature:'SpV3'
+                                           action:^{
+                                             [owner toggle:nil];
+                                           }];
+  EventTypeSpec events[] = {{kEventClassKeyboard, kEventHotKeyPressed},
+                            {kEventClassKeyboard, kEventHotKeyReleased}};
+  self.keyboardReady =
+      InstallApplicationEventHandler(&pressed, 2, events, NULL, NULL) == noErr;
+  [self reloadShortcut];
+  self.resultCopyShortcut =
+      [[SSGlobalShortcut alloc] initWithSignature:'SpCp'
+                                           action:^{
+                                             [owner copyResult:nil];
+                                           }];
+  [self reloadCopyShortcut];
+  [NSNotificationCenter.defaultCenter
+      addObserver:self
+         selector:@selector(keyboardLayoutChanged:)
+             name:NSTextInputContextKeyboardSelectionDidChangeNotification
+           object:nil];
+  self.pasteDelivery =
+      [[SSPasteboardDelivery alloc] initWithBoard:NSPasteboard.generalPasteboard
+                                    restoreFailed:^{
+                                      if (owner.terminating)
+                                        owner.restoreFailedDuringQuit = YES;
+                                      nativeNotice("無法還原先前的剪貼簿");
+                                    }];
+  self.indicator =
+      [[SSWorkIndicator alloc] initWithFailureHandler:^(NSString *message) {
+        [owner.panel showStatus:message ?: owner.state];
+        owner.item.button.toolTip = message ?: owner.state;
+      }];
+  for (NSString *name in @[
+         AVCaptureDeviceWasConnectedNotification,
+         AVCaptureDeviceWasDisconnectedNotification
+       ]) {
+    [NSNotificationCenter.defaultCenter
+        addObserver:self
+           selector:@selector(audioDevicesChanged:)
+               name:name
+             object:nil];
+  }
+  [NSWorkspace.sharedWorkspace.notificationCenter
+      addObserver:self selector:@selector(frontChanged:)
+             name:NSWorkspaceDidActivateApplicationNotification object:nil];
+  [self showControls:nil];
+}
+- (void)frontChanged:(NSNotification *)note {
+  self.activationCount++;
+  prepareComposer(note.userInfo[NSWorkspaceApplicationKey]);
+}
+- (NSString *)shortcutInstructions {
+  if (self.shortcutsLent)
+    return @"另一個候選正在使用快捷鍵，結束該候選後會恢復。";
+  NSString *name =
+      [SSGlobalShortcut nameForTrigger:self.recordingShortcut.activeTrigger];
+  if (!name)
+    return @"可從選單開始／停止錄音，或在控制面板取消工作。";
+  return [NSString
+      stringWithFormat:@"在輸入欄按 %@ 錄音／定稿，Esc 取消。",
+                       name];
+}
+- (void)shortcutState:(NSString *)error {
+  self.state = error ?: (self.shortcutEnabled ? @"就緒" : @"錄音快捷鍵已停用");
+  [self.panel showStatus:self.state];
+  self.panel.shortcutHint.stringValue = [self shortcutInstructions];
+  self.panel.shortcutSwitch.state = self.shortcutEnabled;
+  for (NSMenuItem *item in self.panel.shortcutPicker.itemArray) {
+    if ([item.representedObject isEqual:self.preferredTrigger]) {
+      [self.panel.shortcutPicker selectItem:item];
+      break;
+    }
+  }
+}
+- (void)reloadShortcut {
+  if (self.shortcutsLent)
+    return;
+  int enabled = 0;
+  char *stored = goRecordingShortcut(&enabled);
+  if (!stored) {
+    [self shortcutState:@"錄音快捷鍵設定讀取失敗"];
+    return;
+  }
+  self.preferredTrigger = str(stored);
+  free(stored);
+  self.shortcutEnabled = enabled != 0;
+  NSString *error =
+      enabled && !self.keyboardReady
+          ? @"系統快捷鍵服務無法啟動"
+          : [self.recordingShortcut applyTrigger:self.preferredTrigger
+                                         enabled:self.shortcutEnabled
+                                            save:nil];
+  [self shortcutState:error];
+}
+- (void)changeShortcut:(NSString *)trigger enabled:(BOOL)enabled {
+  if (self.shortcutsLent) {
+    nativeNotice("請先結束另一個候選再變更快捷鍵");
+    return;
+  }
+  if (self.busy) {
+    nativeNotice("工作結束後可變更錄音快捷鍵");
+    return;
+  }
+  if (!trigger) {
+    [self reloadShortcut];
+    return;
+  }
+  if (enabled && !self.keyboardReady) {
+    [self shortcutState:@"系統快捷鍵服務無法啟動"];
+    return;
+  }
+  NSString *error = [self.recordingShortcut
+      applyTrigger:trigger
+           enabled:enabled
+              save:^BOOL {
+                if (!goSaveRecordingShortcut((char *)trigger.UTF8String,
+                                             enabled))
+                  return NO;
+                self.shortcutEnabled = enabled;
+                self.preferredTrigger = trigger;
+                return YES;
+              }];
+  [self shortcutState:error];
+}
+- (void)toggleShortcutEnabled:(id)sender {
+  [self changeShortcut:self.preferredTrigger enabled:!self.shortcutEnabled];
+}
+- (void)trigger:(NSMenuItem *)item {
+  [self changeShortcut:item.representedObject enabled:self.shortcutEnabled];
+}
+- (void)pickTrigger:(NSPopUpButton *)picker {
+  [self trigger:picker.selectedItem];
+}
+- (void)refreshCopySettings {
+  self.panel.resultCopySettings.title =
+      self.resultCopyIssue ? @"複製快捷鍵異常…" : @"複製快捷鍵…";
+  self.panel.resultCopySettings.toolTip =
+      self.resultCopyIssue ?: (self.resultCopyEnabled ? self.resultCopyKey : @"複製快捷鍵已停用");
+}
+- (void)reloadCopyShortcut {
+  if (self.shortcutsLent)
+    return;
+  int enabled = 0;
+  char *key = goCopyShortcut(&enabled);
+  if (!key) {
+    self.resultCopyIssue = @"複製快捷鍵設定讀取失敗";
+  } else {
+    self.resultCopyKey = str(key);
+    free(key);
+    self.resultCopyEnabled = enabled;
+    self.resultCopyIssue = enabled && !self.keyboardReady
+                         ? @"系統快捷鍵服務無法啟動"
+                         : [self.resultCopyShortcut applyTrigger:self.resultCopyKey
+                                                   enabled:enabled
+                                                      save:nil];
+  }
+  [self refreshCopySettings];
+}
+- (void)keyboardLayoutChanged:(NSNotification *)note {
+  [self reloadCopyShortcut];
+}
+- (void)configureCopy:(id)sender {
+  NSAlert *alert = [NSAlert new];
+  alert.messageText = @"複製本次結果的快捷鍵";
+  alert.informativeText =
+      self.resultCopyIssue ?: @"例如 CommandOrControl+Shift+C 或 F9。";
+  [alert addButtonWithTitle:@"儲存"];
+  [alert addButtonWithTitle:@"取消"];
+  NSButton *enabled = [NSButton checkboxWithTitle:@"啟用全域複製快捷鍵"
+                                           target:nil
+                                           action:nil];
+  enabled.state = self.resultCopyEnabled;
+  NSTextField *key = [NSTextField textFieldWithString:self.resultCopyKey ?: @""];
+  [key setAccessibilityLabel:@"複製快捷鍵組合"];
+  NSView *form = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 310, 62)];
+  enabled.frame = NSMakeRect(0, 35, 300, 25);
+  key.frame = NSMakeRect(0, 3, 310, 25);
+  [form addSubview:key];
+  [form addSubview:enabled];
+  alert.accessoryView = form;
+  [alert
+      beginSheetModalForWindow:self.controls
+             completionHandler:^(NSModalResponse choice) {
+               if (self.shortcutsLent || choice != NSAlertFirstButtonReturn)
+                 return;
+               NSString *next = [key.stringValue
+                   stringByTrimmingCharactersInSet:
+                       NSCharacterSet.whitespaceAndNewlineCharacterSet];
+               BOOL on = enabled.state == NSControlStateValueOn;
+               self.resultCopyIssue =
+                   on && !self.keyboardReady
+                       ? @"系統快捷鍵服務無法啟動"
+                       : [self.resultCopyShortcut
+                             applyTrigger:next
+                                  enabled:on
+                                     save:^BOOL {
+                                       if (!goSaveCopyShortcut(
+                                               (char *)next.UTF8String, on))
+                                         return NO;
+                                       self.resultCopyKey = next;
+                                       self.resultCopyEnabled = on;
+                                       return YES;
+                                     }];
+               [self refreshCopySettings];
+               nativeNotice((char *)(self.resultCopyIssue ?: @"複製快捷鍵設定已儲存")
+                                .UTF8String);
+             }];
+}
+- (NSString *)sessionText {
+  size_t length = 0;
+  char *p = goSessionText(&length);
+  NSString *value = [[NSString alloc] initWithBytes:p
+                                             length:length
+                                           encoding:NSUTF8StringEncoding];
+  free(p);
+  return value;
+}
+- (void)refreshResult {
+  size_t length = 0;
+  int provisional = 0;
+  char *bytes = goSessionDisplay(&length, &provisional);
+  NSString *value = [[NSString alloc] initWithBytes:bytes
+                                             length:length
+                                           encoding:NSUTF8StringEncoding]
+                        ?: @"";
+  free(bytes);
+  [self.panel showResult:value provisional:provisional != 0];
+}
+- (void)copyResult:(id)sender {
+  NSString *issue = [self.pasteDelivery copyResult:[self sessionText]];
+  nativeNotice((char *)(issue ?: @"已複製本次辨識結果").UTF8String);
+}
+- (void)windowWillClose:(NSNotification *)notification {
+  if (notification.object != self.controls)
+    return;
+  // Do not keep the whole view hierarchy or a second copy of the transcript
+  // alive while dictating from the menu bar. The session stays in Go.
+  self.lastControlFrame = self.controls.frame;
+  self.controls.delegate = nil;
+  self.controls.contentView = nil;
+  self.controls = nil;
+  self.panel = nil;
+}
+- (void)showControls:(id)sender {
+  if (!self.controls) {
+    self.panel = [[SSControlsView alloc] initWithTarget:self];
+    self.controls = [[SSControlWindow alloc]
+        initWithContentRect:self.panel.bounds
+                  styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
+                    backing:NSBackingStoreBuffered
+                      defer:NO];
+    self.controls.title = @"SpeakSlow 3 · 語音輸入";
+    char *profilePath = goProfilePath();
+    self.controls.subtitle = str(profilePath).lastPathComponent;
+    free(profilePath);
+    self.controls.releasedWhenClosed = NO;
+    self.controls.delegate = self;
+    self.controls.contentView = self.panel;
+    self.panel.stopReadingButton.enabled = self.reader.active;
+    self.panel.readingStatus.stringValue = self.readingState ?: @"";
+    [self refreshCopySettings];
+    self.panel.cancelButton.hidden = !self.busy;
+    self.panel.fileResultsButton.hidden = self.busy || !goFileCount();
+    [self.panel showStatus:self.state];
+    self.panel.shortcutHint.stringValue = [self shortcutInstructions];
+    self.panel.shortcutSwitch.state = self.shortcutEnabled;
+    self.panel.shortcutSwitch.enabled = self.panel.shortcutPicker.enabled =
+        !self.busy && !self.shortcutsLent;
+    self.panel.resultCopySettings.enabled = !self.shortcutsLent;
+    NSPopUpButton *picker = self.panel.shortcutPicker;
+    for (NSArray *row in [SSGlobalShortcut choices]) {
+      [picker addItemWithTitle:row[1]];
+      picker.lastItem.representedObject = row[0];
+      if ([self.preferredTrigger isEqual:row[0]])
+        [picker selectItem:picker.lastItem];
+    }
+    if (NSIsEmptyRect(self.lastControlFrame))
+      [self.controls center];
+    else
+      [self.controls setFrame:[self.controls constrainFrameRect:self.lastControlFrame
+                                                       toScreen:nil] display:NO];
+  }
+  [self refresh:nil];
+  [self refreshResult];
+  [self.controls orderFront:nil];
+}
+- (void)microphonePermission:(id)sender {
+  if ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] ==
+      AVAuthorizationStatusNotDetermined) {
+    [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio
+                             completionHandler:^(BOOL granted) {
+                               dispatch_async(dispatch_get_main_queue(), ^{
+                                 [self refresh:nil];
+                               });
+                             }];
+  } else {
+    [NSWorkspace.sharedWorkspace
+        openURL:[NSURL
+                    URLWithString:@"x-apple.systempreferences:com.apple."
+                                  @"preference.security?Privacy_Microphone"]];
+  }
+}
+- (void)accessibilityPermission:(id)sender {
+  AXIsProcessTrustedWithOptions(
+      (__bridge CFDictionaryRef)
+          @{(__bridge NSString *)kAXTrustedCheckOptionPrompt : @YES});
+  [self refresh:nil];
+}
+- (void)audioDevicesChanged:(NSNotification *)note {
+  if (![note.object hasMediaType:AVMediaTypeAudio])
+    return;
+  dispatch_async(dispatch_get_main_queue(), ^{
+    [self refreshMicrophones];
+  });
+}
+- (void)applicationDidBecomeActive:(NSNotification *)note {
+  if (!self.busy && self.shortcutEnabled &&
+      !self.recordingShortcut.activeTrigger)
+    [self reloadShortcut];
+  if (self.controls)
+    [self refresh:nil];
+}
+- (void)fillMicrophones:(NSMenu *)menu popup:(BOOL)popup {
+  [menu removeAllItems];
+  int legacy = 0;
+  char *stored = goMicrophonePreference(&legacy);
+  if (!stored) {
+    [menu addItemWithTitle:@"麥克風設定讀取失敗" action:NULL keyEquivalent:@""]
+        .enabled = NO;
+    if (popup)
+      self.panel.micNote.stringValue = @"請重新檢查裝置設定";
+    return;
+  }
+  NSString *saved = str(stored);
+  free(stored);
+  BOOL authorized =
+      [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] ==
+      AVAuthorizationStatusAuthorized;
+  SEL action = popup ? NULL : @selector(device:);
+  [self add:@"系統預設" action:action value:@"" menu:menu];
+  NSMenuItem *selected = menu.itemArray.lastObject;
+  BOOL found = NO;
+  for (AVCaptureDevice *device in authorized ? devices() : @[]) {
+    [self add:device.localizedName
+        action:action
+         value:device.uniqueID
+          menu:menu];
+    if ([device.uniqueID isEqual:saved]) {
+      selected = menu.itemArray.lastObject;
+      found = YES;
+    }
+  }
+  NSString *note = @"";
+  if (legacy || (saved.length && !found)) {
+    NSString *label =
+        legacy ? @"原 2.x 麥克風（需重新選取）"
+               : (authorized ? @"先前的麥克風（未連接）" : @"先前選取的麥克風");
+    [self add:label action:NULL value:nil menu:menu];
+    selected = menu.itemArray.lastObject;
+    if (legacy)
+      note = @"2.x 的裝置需重新選取，目前採用系統預設。";
+    else if (authorized)
+      note = @"指定裝置未連接，本次錄音將嘗試系統預設。";
+  }
+  if (popup) {
+    [self.panel.micPicker selectItem:selected];
+    // Keep the original choice as a visible placeholder, even without
+    // permission.
+    if (!selected.representedObject)
+      selected.enabled = NO;
+    self.panel.micNote.stringValue = self.captureDescription ?: note;
+    self.panel.micNote.toolTip = self.captureDescription ?: note;
+  } else
+    selected.state = NSControlStateValueOn;
+}
+- (void)refreshMicrophones {
+  if (self.panel.micPicker)
+    [self fillMicrophones:self.panel.micPicker.menu popup:YES];
+}
+- (void)pickedMicrophone:(NSPopUpButton *)picker {
+  NSMenuItem *item = picker.selectedItem;
+  if (item.representedObject)
+    [self device:item];
+}
+- (void)refreshOutput {
+  NSInteger flags = goOutputFlags();
+  self.panel.pasteSwitch.enabled = self.panel.enterSwitch.enabled = flags >= 0;
+  self.panel.pasteSwitch.state = flags >= 0 && (flags & SSOutputPaste);
+  self.panel.enterSwitch.state = flags >= 0 && (flags & SSOutputReturn);
+  if (flags < 0)
+    nativeNotice("無法讀取輸入設定");
+}
+- (void)outputChanged:(NSButton *)button {
+  setOption(button == self.panel.pasteSwitch ? @"paste_after_transcription"
+                                       : @"auto_enter_after_paste",
+            button.state ? @"true" : @"false");
+  [self refreshOutput];
+}
+- (void)refresh:(id)sender {
+  [self refreshOutput];
+  if (sender && !self.busy) {
+    [self reloadShortcut];
+    [self reloadCopyShortcut];
+  }
+  [self refreshMicrophones];
+  NSString *mic = @"待詢問";
+  switch ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio]) {
+  case AVAuthorizationStatusAuthorized:
+    mic = @"已允許";
+    break;
+  case AVAuthorizationStatusDenied:
+    mic = @"未允許";
+    break;
+  case AVAuthorizationStatusRestricted:
+    mic = @"受限制";
+    break;
+  default:
+    break;
+  }
+  [self.panel showMicrophoneAccess:mic accessibility:AXIsProcessTrusted()];
+}
+- (BOOL)applicationShouldHandleReopen:(NSApplication *)app
+                    hasVisibleWindows:(BOOL)flag {
+  [self showControls:nil];
+  return YES;
+}
+- (void)add:(NSString *)title
+     action:(SEL)action
+      value:(id)value
+       menu:(NSMenu *)menu {
+  NSMenuItem *i = [menu addItemWithTitle:title action:action keyEquivalent:@""];
+  i.target = self;
+  i.representedObject = value;
+}
+- (void)menuNeedsUpdate:(NSMenu *)m {
+  [m removeAllItems];
+  [self add:@"語音輸入控制面板"
+      action:@selector(showControls:)
+       value:nil
+        menu:m];
+  [self add:self.state action:NULL value:nil menu:m];
+  [self add:@"開始／停止錄音" action:@selector(toggle:) value:nil menu:m];
+  if (self.busy)
+    [self add:@"取消錄音　Esc" action:@selector(cancel:) value:nil menu:m];
+  [self add:@"資料匯入" action:@selector(showImporter:) value:nil menu:m];
+  [self add:@"寫作設定" action:@selector(showWriting:) value:nil menu:m];
+  [self add:@"設定潤稿服務…" action:@selector(provider:) value:nil menu:m];
+  [self add:@"編輯替換字典…" action:@selector(dictionary:) value:nil menu:m];
+  [self add:@"自訂語音符號…" action:@selector(emojiAliases:) value:nil menu:m];
+  [self add:@"字幕匯出" action:@selector(showSubtitles:) value:nil menu:m];
+  [self add:@"轉錄音檔…" action:@selector(openAudio:) value:nil menu:m];
+  [self add:@"音檔處理結果" action:@selector(showFileResults:) value:nil menu:m];
+  [self add:@"複製本次辨識結果" action:@selector(copyResult:) value:nil menu:m];
+  [self add:@"歷史紀錄" action:@selector(history:) value:nil menu:m];
+  [self add:@"重新辨識上次中斷錄音" action:@selector(retry:) value:nil menu:m];
+  [self add:@"檢查台灣中文語音資產"
+      action:@selector(probeAssets:)
+       value:nil
+        menu:m];
+  [self add:@"下載台灣中文語音資產"
+      action:@selector(installAssets:)
+       value:nil
+        menu:m];
+  [self add:@"朗讀選取文字" action:@selector(readSelection:) value:nil menu:m];
+  [self add:@"朗讀最新一筆" action:@selector(read:) value:nil menu:m];
+  if (self.reader.active)
+    [self add:@"停止朗讀" action:@selector(stopReading:) value:nil menu:m];
+  NSMenu *triggers = [[NSMenu alloc] init];
+  [self add:@"錄音快捷鍵" action:NULL value:nil menu:m];
+  m.itemArray.lastObject.submenu = triggers;
+  NSString *configured = self.preferredTrigger;
+  [self add:@"啟用錄音快捷鍵"
+      action:@selector(toggleShortcutEnabled:)
+       value:nil
+        menu:triggers];
+  triggers.itemArray.lastObject.state = self.shortcutEnabled;
+  for (NSArray *row in [SSGlobalShortcut choices]) {
+    [self add:row[1] action:@selector(trigger:) value:row[0] menu:triggers];
+    triggers.itemArray.lastObject.state = [configured isEqual:row[0]];
+  }
+  NSMenu *d = [[NSMenu alloc] init];
+  [self add:@"麥克風" action:NULL value:nil menu:m];
+  m.itemArray.lastObject.submenu = d;
+  [self fillMicrophones:d popup:NO];
+  NSMenu *p = [[NSMenu alloc] init];
+  [self add:@"Apple 語音模式" action:NULL value:nil menu:m];
+  m.itemArray.lastObject.submenu = p;
+  for (NSString *profile in @[ @"accurate", @"responsive", @"dictation" ]) {
+    [self add:profile action:@selector(profile:) value:profile menu:p];
+    p.itemArray.lastObject.state =
+        [option(@"apple_response_profile") isEqual:profile];
+  }
+  for (NSArray *setting in @[
+         @[ @"自動潤稿", @"enable_ai_optimization" ],
+         @[ @"辨識文字轉為台灣繁體", @"convert_transcription" ],
+         @[ @"保存錄音", @"save_audio" ],
+         @[ @"輸入到目標欄位", @"paste_after_transcription" ],
+         @[ @"輸入後按 Enter 送出", @"auto_enter_after_paste" ]
+       ]) {
+    [self add:setting[0] action:@selector(setting:) value:setting[1] menu:m];
+    m.itemArray.lastObject.state = [option(setting[1]) isEqual:@"true"];
+  }
+  [self add:@"結束 SpeakSlow 3" action:@selector(quit:) value:nil menu:m];
+}
+- (void)showSubtitles:(id)sender {
+  if (!self.subtitles)
+    self.subtitles = [SSSubtitleWindow new];
+  [self.subtitles show];
+}
+- (void)showImporter:(id)sender {
+  if (!self.importer)
+    self.importer = [SSImportWindow new];
+  [self.importer
+      showSnapshot:[sender isKindOfClass:NSString.class] ? sender : nil];
+}
+- (void)showWriting:(id)sender {
+  if (!self.writing) self.writing=[SSWritingWindow new];
+  [self.writing show];
+}
+- (void)provider:(id)sender {
+  NSAlert *alert = [NSAlert new];
+  alert.messageText = @"潤稿服務";
+  alert.informativeText =
+      @"Apple 與 Ollama 使用本機服務。啟用遠端服務後，辨識文字會傳到指定網址。";
+  [alert addButtonWithTitle:@"儲存"];
+  [alert addButtonWithTitle:@"取消"];
+  NSView *form = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 400, 180)];
+  NSPopUpButton *providers = [[NSPopUpButton alloc] initWithFrame:NSZeroRect
+                                                        pullsDown:NO];
+  NSArray *choices = @[
+    @"apple_on_device", @"ollama", @"openai", @"deepseek", @"gemini", @"custom"
+  ];
+  [providers addItemsWithTitles:choices];
+  [providers selectItemWithTitle:option(@"ai_provider")];
+  NSPopUpButton *modes = [[NSPopUpButton alloc] initWithFrame:NSZeroRect
+                                                    pullsDown:NO];
+  [modes
+      addItemsWithTitles:@[ @"先輸入原文，再保存本機潤稿", @"等待潤稿後輸入" ]];
+  [modes
+      selectItemAtIndex:[option(@"apple_polishing_output_mode") isEqual:@"fast"]
+                            ? 0
+                            : 1];
+  NSTextField *base = [NSTextField textFieldWithString:option(@"ai_base_url")];
+  NSTextField *model = [NSTextField textFieldWithString:option(@"ai_model")];
+  NSSecureTextField *key = [[NSSecureTextField alloc] initWithFrame:NSZeroRect];
+  key.placeholderString = @"留白沿用相同網址的已存金鑰";
+  NSArray *inputs = @[ providers, modes, base, model, key ];
+  NSArray *labels =
+      @[ @"服務", @"Apple 輸出", @"遠端網址", @"模型名稱", @"API 金鑰" ];
+  for (int i = 0; i < 5; i++) {
+    NSView *input = inputs[i];
+    input.frame = NSMakeRect(94, 145 - i * 33, 300, 28);
+    [form addSubview:input];
+    NSTextField *label = [NSTextField labelWithString:labels[i]];
+    label.frame = NSMakeRect(0, 145 - i * 33, 90, 24);
+    [form addSubview:label];
+  }
+  alert.accessoryView = form;
+  [NSApp activate];
+  if ([alert runModal] != NSAlertFirstButtonReturn)
+    return;
+  if ([providers.titleOfSelectedItem isEqual:@"ollama"]) {
+    if (!self.writing) self.writing=[SSWritingWindow new];
+    [self.writing showOllama:model.stringValue.length?@"use":@"refresh" model:model.stringValue];
+    return;
+  }
+  int result = goConfigureProvider(
+      (char *)providers.titleOfSelectedItem.UTF8String,
+      (char *)base.stringValue.UTF8String, (char *)model.stringValue.UTF8String,
+      (char *)key.stringValue.UTF8String,
+      modes.indexOfSelectedItem == 0 ? "fast" : "wait_for_polished");
+  if (result == 2)
+    nativeNotice("更換遠端網址時請輸入該服務的金鑰");
+  else if (!result)
+    nativeNotice("潤稿設定無法儲存，請檢查網址與模型");
+}
+- (void)chooseTerm:(id)sender {
+  NSDictionary *d = self.terms.selectedItem.representedObject;
+  self.from.stringValue = d[@"original"] ?: @"";
+  self.to.stringValue = d[@"replacement"] ?: @"";
+}
+- (void)dictionary:(id)sender {
+  if (!self.writing) self.writing = [SSWritingWindow new];
+  [self.writing showDictionary];
+}
+- (void)emojiAliases:(id)sender {
+  char *json = goEmojiAliases();
+  if (!json) {
+    nativeNotice("語音符號讀取失敗");
+    return;
+  }
+  NSData *data = [NSData dataWithBytes:json length:strlen(json)];
+  free(json);
+  NSDictionary *aliases = [NSJSONSerialization JSONObjectWithData:data
+                                                          options:0
+                                                            error:nil];
+  if (![aliases isKindOfClass:NSDictionary.class]) {
+    nativeNotice("語音符號讀取失敗");
+    return;
+  }
+  NSMutableArray *items = [NSMutableArray array];
+  for (NSString *name in
+       [aliases.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+    [items addObject:@{@"original" : name, @"replacement" : aliases[name]}];
+  }
+  [self editEmojiItems:items];
+}
+- (void)editEmojiItems:(NSArray *)items {
+  NSAlert *alert = [NSAlert new];
+  alert.messageText = @"自訂語音符號";
+    alert.informativeText =
+        @"說出名稱後加上「表情」或「符號」，即可輸入對應文字。";
+  [alert addButtonWithTitle:@"儲存"];
+  [alert addButtonWithTitle:@"取消"];
+  [alert addButtonWithTitle:@"刪除選取項目"];
+  NSView *form = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 350, 160)];
+  self.terms = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 125, 350, 28)
+                                          pullsDown:NO];
+  [self.terms addItemWithTitle:@"新增項目"];
+  for (NSDictionary *d in items) {
+    [self.terms.menu addItemWithTitle:d[@"original"]
+                               action:NULL
+                        keyEquivalent:@""];
+    self.terms.lastItem.representedObject = d;
+  }
+  self.terms.target = self;
+  self.terms.action = @selector(chooseTerm:);
+  [form addSubview:self.terms];
+  self.from = [NSTextField textFieldWithString:@""];
+  self.to = [NSTextField textFieldWithString:@""];
+  NSArray *inputs = @[ self.from, self.to ];
+  NSArray *labels =
+      @[ @"名稱", @"符號" ];
+  for (NSUInteger i = 0; i < labels.count; i++) {
+    NSTextField *field = inputs[i];
+    field.frame = NSMakeRect(85, 95 - i * 30, 260, 24);
+    NSTextField *label = [NSTextField labelWithString:labels[i]];
+    label.frame = NSMakeRect(0, 95 - i * 30, 80, 24);
+    [form addSubview:label];
+    [form addSubview:field];
+  }
+  [self chooseTerm:nil];
+  alert.accessoryView = form;
+  [NSApp activate];
+  NSModalResponse answer = [alert runModal];
+  NSString *old =
+      self.terms.selectedItem.representedObject[@"original"] ?: @"";
+  BOOL remove = answer == NSAlertThirdButtonReturn;
+  if (answer == NSAlertFirstButtonReturn || (remove && old.length)) {
+    if (!goEditEmoji((char *)old.UTF8String,
+                     (char *)self.from.stringValue.UTF8String,
+                     (char *)self.to.stringValue.UTF8String, remove))
+      nativeNotice("語音符號未儲存，請確認名稱和符號皆已填寫且名稱未重複");
+  }
+}
+- (void)showFileResults:(id)sender {
+  if (!self.fileResults)
+    self.fileResults = [SSFileQueueWindow new];
+  [self.fileResults refresh];
+  [self.fileResults.window makeKeyAndOrderFront:nil];
+}
+- (void)queueAudioPaths:(NSArray<NSString *> *)paths {
+  if (!paths.count)
+    return;
+  __attribute__((objc_precise_lifetime)) NSMutableData *storage =
+      [NSMutableData dataWithLength:paths.count * sizeof(char *)];
+  char **names = storage.mutableBytes;
+  for (NSUInteger i = 0; i < paths.count; i++)
+    names[i] = (char *)paths[i].fileSystemRepresentation;
+  goQueueFiles(names, (int)paths.count);
+}
+- (void)openAudio:(id)sender {
+  NSOpenPanel *p = [NSOpenPanel openPanel];
+  p.canChooseDirectories = NO;
+  p.allowsMultipleSelection = YES;
+  [p beginWithCompletionHandler:^(NSModalResponse response) {
+    if (response == NSModalResponseOK) {
+      NSMutableArray *paths = [NSMutableArray array];
+      for (NSURL *u in p.URLs)
+        [paths addObject:u.path];
+      [self queueAudioPaths:paths];
+    }
+  }];
+}
+- (void)application:(NSApplication *)app
+          openFiles:(NSArray<NSString *> *)paths {
+  NSMutableArray *audio = [NSMutableArray array];
+  for (NSString *path in paths) {
+    if ([path.pathExtension isEqual:@"snapshot"])
+      [self showImporter:path];
+    else
+      [audio addObject:path];
+  }
+  [self queueAudioPaths:audio];
+  [app replyToOpenOrPrint:NSApplicationDelegateReplySuccess];
+}
+- (void)toggle:(id)sender {
+  if (self.shortcutsLent) {
+    nativeNotice("請在新開啟的候選開始錄音");
+    return;
+  }
+  NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+  // Only the original recording target may select app-specific words or style.
+  NSString *bundle = self.target && !self.target.terminated && [front isEqual:self.target] ? front.bundleIdentifier : nil;
+  long long gen = goToggle((char *)(bundle ?: @"").UTF8String);
+  if (gen) {
+    SSStopCorrection();
+    self.generation = gen;
+    self.target = front;
+    self.focus = focused(front);
+    if (!self.focus && [front.bundleIdentifier isEqualToString:@"com.openai.codex"]) {
+      prepareComposer(front);
+      // Only retry during startup, never acquire a new target at delivery.
+      NSUInteger activation = self.activationCount;
+      SSRetryComposerFocus(^BOOL {
+        return self.generation == gen && self.target == front && !self.focus &&
+               self.activationCount == activation &&
+               NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier ==
+                   front.processIdentifier;
+      }, ^id { return focused(front); }, ^(id field) { self.focus = field; });
+    }
+  }
+}
+- (void)stopReading:(id)sender {
+  [self.reader stop];
+}
+- (void)updateEscape {
+  BOOL needed = self.keyboardReady && !self.shortcutsLent && !self.terminating &&
+                (self.busy || self.reader.active);
+  if (needed && !self.escape) {
+    EventHotKeyRef key = NULL;
+    if (registerKey(kVK_Escape, 0, 2, &key) == noErr) self.escape = key;
+  } else if (!needed && self.escape) {
+    UnregisterEventHotKey(self.escape);
+    self.escape = NULL;
+  }
+}
+- (void)cancel:(id)sender {
+  [self.reader stop];
+  SSStopCorrection();
+  goCancel();
+}
+- (void)device:(NSMenuItem *)i {
+  setOption(@"v3_microphone_uid", i.representedObject);
+  [self refreshMicrophones];
+}
+- (void)profile:(NSMenuItem *)i {
+  setOption(@"apple_response_profile", i.representedObject);
+}
+- (void)setting:(NSMenuItem *)i {
+  if ([i.representedObject isEqual:@"enable_ai_optimization"] && [option(@"ai_provider") isEqual:@"ollama"]) {
+    if (!self.writing) self.writing=[SSWritingWindow new];
+    [self.writing showOllama:i.state?@"disable":@"enable" model:option(@"ai_model")];
+    return;
+  }
+  setOption(i.representedObject, i.state ? @"false" : @"true");
+  [self refreshOutput];
+}
+- (void)history:(id)sender {
+  if (!self.history)
+    self.history = [[SSHistoryWindow alloc] init];
+  [self.history openHistoryBusy:self.busy];
+}
+- (void)retry:(id)sender {
+  goRetry();
+}
+- (void)probeAssets:(id)sender {
+  goSpeechAssets(0);
+}
+- (void)installAssets:(id)sender {
+  goSpeechAssets(1);
+}
+- (void)readSelection:(id)sender {
+  id element = focused(NSWorkspace.sharedWorkspace.frontmostApplication);
+  if (!element) {
+    nativeNotice("無法取得選取文字，請確認焦點與輔助使用權限");
+    return;
+  }
+  CFTypeRef selection = NULL;
+  AXError e = AXUIElementCopyAttributeValue(
+      (__bridge AXUIElementRef)element, kAXSelectedTextAttribute, &selection);
+  id value = CFBridgingRelease(selection);
+  if (e != kAXErrorSuccess || ![value isKindOfClass:NSString.class] ||
+      ![value length]) {
+    nativeNotice("目標欄位沒有可朗讀的選取文字");
+    return;
+  }
+  [self.reader read:value];
+}
+- (void)read:(id)sender {
+  goReadLatest();
+}
+- (NSApplicationTerminateReply)applicationShouldTerminate:
+    (NSApplication *)sender {
+  self.terminating = YES;
+  [self.reader stop];
+  [self updateEscape];
+  SSStopCorrection();
+  BOOL pending = goBeginShutdown() != 0;
+  [self stop:self.generation];
+  if (pending)
+    return NSTerminateLater;
+  if (self.pasteDelivery.pending) {
+    [self finishQuit:YES];
+    return NSTerminateLater;
+  }
+  return NSTerminateNow;
+}
+- (void)finishQuit:(BOOL)workerReady {
+  [self.pasteDelivery whenSettled:^(BOOL restored) {
+    BOOL clipOK = restored && !self.restoreFailedDuringQuit;
+    BOOL allow = workerReady && clipOK;
+    [NSApp replyToApplicationShouldTerminate:allow];
+    if (!allow) {
+      self.terminating = NO;
+      [self updateEscape];
+      self.restoreFailedDuringQuit = NO;
+      if (!workerReady && !clipOK)
+        nativeNotice("結束中止：錄音寫入與剪貼簿還原均失敗");
+      else
+        nativeNotice(clipOK ? "結束中止：錄音寫入失敗，已保留暫存檔"
+                            : "結束中止：無法還原先前的剪貼簿");
+      goResumeAfterQuitFailure();
+    }
+  }];
+}
+- (void)quit:(id)sender {
+  [NSApp terminate:nil];
+}
+- (void)begin:(long long)gen uid:(NSString *)uid legacy:(BOOL)legacy {
+  if (!goActive(gen))
+    return;
+  AVAuthorizationStatus auth =
+      [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
+  if (auth == AVAuthorizationStatusNotDetermined) {
+    [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio
+                             completionHandler:^(BOOL granted) {
+                               dispatch_async(dispatch_get_main_queue(), ^{
+                                 if (granted)
+                                   [self begin:gen uid:uid legacy:legacy];
+                                 else
+                                   goFail(gen, "microphone_denied");
+                               });
+                             }];
+    return;
+  }
+  if (auth != AVAuthorizationStatusAuthorized) {
+    goFail(gen, "microphone_denied");
+    return;
+  }
+  AVCaptureSession *s = [AVCaptureSession new];
+  AVCaptureAudioDataOutput *out = [AVCaptureAudioDataOutput new];
+  __block AVCaptureDeviceInput *input = nil;
+  BOOL fallback = NO;
+  BOOL available = SSPrepareMicrophone(
+      uid,
+      ^BOOL(NSString *chosen) {
+        AVCaptureDevice *device =
+            chosen.length
+                ? [AVCaptureDevice deviceWithUniqueID:chosen]
+                : [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeAudio];
+        if (!device || !device.connected ||
+            ![device hasMediaType:AVMediaTypeAudio])
+          return NO;
+        input = [AVCaptureDeviceInput deviceInputWithDevice:device error:nil];
+        return input != nil && [s canAddInput:input];
+      },
+      &fallback);
+  if (!available) {
+    goFail(gen, "microphone_unavailable");
+    return;
+  }
+  [s addInput:input];
+  if (![s canAddOutput:out]) {
+    goFail(gen, "microphone_unavailable");
+    return;
+  }
+  [s addOutput:out];
+  out.audioSettings = @{
+    AVFormatIDKey : @(kAudioFormatLinearPCM),
+    AVSampleRateKey : @16000,
+    AVNumberOfChannelsKey : @1,
+    AVLinearPCMBitDepthKey : @16,
+    AVLinearPCMIsFloatKey : @NO,
+    AVLinearPCMIsBigEndianKey : @NO
+  };
+  self.capture = [[Capture alloc] init];
+  self.capture.job = gen;
+  [out setSampleBufferDelegate:self.capture queue:self.samples];
+  self.session = s;
+  NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+  void (^fault)(NSNotification *) = ^(NSNotification *note) {
+    // A queued notification from a released device must not cancel a later job.
+    dispatch_async(dispatch_get_main_queue(), ^{
+      if (self.session == s && self.generation == gen)
+        goFail(gen, "microphone_interrupted");
+    });
+  };
+  NSMutableArray *observers = [NSMutableArray array];
+  for (NSString *name in @[
+         AVCaptureSessionRuntimeErrorNotification,
+         AVCaptureSessionWasInterruptedNotification
+       ]) {
+    [observers addObject:[center addObserverForName:name
+                                             object:s
+                                              queue:nil
+                                         usingBlock:fault]];
+  }
+  [observers addObject:[center addObserverForName:
+                                   AVCaptureDeviceWasDisconnectedNotification
+                                           object:input.device
+                                            queue:nil
+                                       usingBlock:fault]];
+  self.captureObservers = observers;
+  [s startRunning];
+  if (!s.running) {
+    goFail(gen, "microphone_unavailable");
+    return;
+  }
+  self.captureDescription =
+      [NSString stringWithFormat:@"本次使用 %@。變更輸入裝置將於下次錄音生效。",
+                                 input.device.localizedName];
+  self.panel.micNote.stringValue = self.captureDescription;
+  self.panel.micNote.toolTip = self.captureDescription;
+  nativeStatus(fallback ? "錄音中 · 改用系統預設"
+                        : (legacy ? "錄音中 · 系統預設" : "錄音中"),
+               1);
+}
+- (void)stop:(long long)gen {
+  if (gen != self.generation)
+    return;
+  if (self.session) {
+    for (id token in self.captureObservers)
+      [NSNotificationCenter.defaultCenter removeObserver:token];
+    self.captureObservers = nil;
+    [self.session stopRunning];
+    dispatch_sync(self.samples, ^{
+                  });
+    self.capture = nil;
+    self.session = nil;
+    self.captureDescription = nil;
+    [self refreshMicrophones];
+  }
+  goEnded(gen);
+}
+@end
+
+void nativeResultChanged(void) {
+  dispatch_async(dispatch_get_main_queue(), ^{
+    if (desk.controls.visible)
+      [desk refreshResult];
+  });
+}
+void nativeRun(void) {
+  @autoreleasepool {
+    [NSApplication sharedApplication];
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    desk = [[Desktop alloc] init];
+    NSApp.delegate = desk;
+    [NSApp run];
+  }
+}
+void nativeBegin(long long gen, char *mic, int legacy) {
+  NSString *uid = str(mic);
+  dispatch_async(dispatch_get_main_queue(), ^{
+    [desk begin:gen uid:uid legacy:legacy != 0];
+  });
+}
+void nativeStop(long long gen) {
+  dispatch_async(dispatch_get_main_queue(), ^{
+    [desk stop:gen];
+  });
+}
+// A settings or history error must not end another active job's indicator
+// or unregister its cancel key. Job transitions alone own those controls.
+void nativeNotice(char *s) {
+  NSString *message = str(s);
+  dispatch_async(dispatch_get_main_queue(), ^{
+    [desk.panel showStatus:message];
+    desk.item.button.toolTip = message;
+    if (!desk.busy)
+      desk.state = message;
+  });
+}
+static void refreshFileResults(void) {
+  if (desk.panel)
+    desk.panel.fileResultsButton.hidden = desk.busy || !goFileCount();
+  if (desk.fileResults.window.visible)
+    [desk.fileResults refresh];
+}
+void nativeFileQueueChanged(void) {
+  dispatch_async(dispatch_get_main_queue(), ^{ refreshFileResults(); });
+}
+void nativeStatus(char *s, int active) {
+  NSString *text = str(s);
+  dispatch_async(dispatch_get_main_queue(), ^{
+    desk.state = text;
+    desk.busy = active;
+    refreshFileResults();
+    [desk.history jobState:text active:active != 0];
+    desk.panel.cancelButton.hidden = !active;
+    [desk.panel showStatus:text];
+    desk.panel.shortcutSwitch.enabled = !active && !desk.shortcutsLent;
+    desk.panel.shortcutPicker.enabled = !active && !desk.shortcutsLent;
+    desk.item.button.toolTip = text;
+    [desk updateEscape];
+    if (active) {
+      [desk.indicator showStatus:text];
+    } else {
+      [desk.indicator hide];
+    }
+  });
+}
+static BOOL targetIsCurrent(void) {
+  id now = focused(desk.target);
+  return desk.focus && now &&
+         CFEqual((__bridge CFTypeRef)desk.focus, (__bridge CFTypeRef)now) &&
+         desk.target.processIdentifier ==
+             NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
+}
+// Inspect the selection and only the range we just inserted. Reading the
+// entire value would expose unrelated contents of the destination document.
+static NSRange selectionOf(AXUIElementRef field) {
+  CFTypeRef value = NULL;
+  AXError err = AXUIElementCopyAttributeValue(
+      field, kAXSelectedTextRangeAttribute, &value);
+  CFRange range = {0, 0};
+  BOOL valid =
+      err == kAXErrorSuccess && value &&
+      CFGetTypeID(value) == AXValueGetTypeID() &&
+      AXValueGetValue((AXValueRef)value, kAXValueCFRangeType, &range) &&
+      range.location >= 0 && range.length >= 0;
+  if (value)
+    CFRelease(value);
+  return valid ? NSMakeRange(range.location, range.length)
+               : NSMakeRange(NSNotFound, 0);
+}
+// AX setters can acknowledge an edit that the receiver vetoed. Do not read
+// any document text unless the original field's caret first moved to exactly
+// the end of the expected insertion. AX calls can yield to the other app.
+static SSReceipt fieldReceipt(AXUIElementRef field, NSRange range,
+                              NSString *expected, SSOutputCheck target,
+                              NSString **issue) {
+  *issue = target();
+  if (*issue || range.location == NSNotFound)
+    return SSReceiptUnknown;
+  NSRange caret = selectionOf(field);
+  *issue = target();
+  if (*issue || caret.location == NSNotFound)
+    return SSReceiptUnknown;
+  if (!NSEqualRanges(caret, NSMakeRange(NSMaxRange(range), 0)))
+    return SSReceiptPending;
+  CFRange requested = CFRangeMake(range.location, range.length);
+  AXValueRef parameter = AXValueCreate(kAXValueCFRangeType, &requested);
+  if (!parameter)
+    return SSReceiptUnknown;
+  CFTypeRef value = NULL;
+  AXError err = AXUIElementCopyParameterizedAttributeValue(
+      field, kAXStringForRangeParameterizedAttribute, parameter, &value);
+  CFRelease(parameter);
+  id string = CFBridgingRelease(value);
+  *issue = target();
+  if (*issue || err != kAXErrorSuccess || ![string isKindOfClass:NSString.class])
+    return SSReceiptUnknown;
+  caret = selectionOf(field);
+  *issue = target();
+  if (*issue || caret.location == NSNotFound)
+    return SSReceiptUnknown;
+  return SSFieldReceivedText(range, caret, expected, string)
+             ? SSReceiptConfirmed : SSReceiptPending;
+}
+
+static BOOL postKey(pid_t pid, CGKeyCode key, CGEventFlags flags) {
+  CGEventRef down = CGEventCreateKeyboardEvent(NULL, key, true);
+  CGEventRef up = CGEventCreateKeyboardEvent(NULL, key, false);
+  if (!down || !up) {
+    if (down)
+      CFRelease(down);
+    if (up)
+      CFRelease(up);
+    return NO;
+  }
+  CGEventSetFlags(down, flags);
+  CGEventSetFlags(up, flags);
+  CGEventPostToPid(pid, down);
+  CGEventPostToPid(pid, up);
+  CFRelease(down);
+  CFRelease(up);
+  return YES;
+}
+
+static void insertText(long long gen, NSString *text,
+                       void (^complete)(NSString *)) {
+  if (!text.length) {
+    complete(@"沒有可輸入的文字");
+    return;
+  }
+  pid_t pid = desk.target.processIdentifier;
+  SSOutputCheck target = ^NSString * {
+    if (!goDelivery(gen))
+      return @"已取消輸入";
+    if (!AXIsProcessTrusted())
+      return @"歷史已保存，請授權輔助使用以輸入文字";
+    if (!desk.target || !desk.focus)
+      return @"未取得開始錄音時的輸入欄位，文字已保存在歷史";
+    if (!targetIsCurrent() || desk.target.processIdentifier != pid)
+      return @"無法確認仍是原輸入欄位，文字已保存在歷史";
+    return nil;
+  };
+  __block BOOL usedClipboard = NO;
+  __block NSRange insertedRange = NSMakeRange(NSNotFound, 0);
+  SSDeliverDictation(
+      ^NSInteger {
+        return goOutputFlags();
+      },
+      target,
+      ^(SSOutputCheck validate, SSOutputDone inserted) {
+        SSOutputDone verify = ^(NSString *error) {
+          SSOutputDone finish = ^(NSString *issue) {
+            if (issue) {
+              SSStopCorrectionForGeneration(gen);
+            } else {
+              desk.verifiedInputGeneration = gen;
+              SSConfirmCorrection(gen, NO);
+            }
+            inserted(issue);
+          };
+          if (error) {
+            finish(error);
+            return;
+          }
+          id original = desk.focus;
+          SSOutputCheck current = ^NSString * {
+            NSString *issue = validate();
+            if (!issue && usedClipboard && !desk.pasteDelivery.ownsStagedText)
+              return @"剪貼簿已變更，請檢查原欄位 · 已存入歷史";
+            return issue;
+          };
+          NSInteger flags = goOutputFlags();
+          SSAwaitReceipt(^SSReceipt(NSString **issue) {
+            return fieldReceipt((__bridge AXUIElementRef)original, insertedRange,
+                                text, current, issue);
+          }, usedClipboard, flags >= 0 && (flags & SSOutputReturn), finish);
+        };
+        AXUIElementRef element = (__bridge AXUIElementRef)desk.focus;
+        Boolean settable = false;
+        AXError probe = AXUIElementIsAttributeSettable(
+            element, kAXSelectedTextAttribute, &settable);
+        BOOL preferNativePaste = NO;
+        if (probe == kAXErrorSuccess && settable &&
+            ([desk.target.bundleIdentifier isEqualToString:@"com.apple.TextEdit"] ||
+             [desk.target.bundleIdentifier isEqualToString:@"com.openai.codex"])) {
+          CFTypeRef rawRole = NULL;
+          AXError roleError = AXUIElementCopyAttributeValue(
+              element, kAXRoleAttribute, &rawRole);
+          id role = CFBridgingRelease(rawRole);
+          preferNativePaste = roleError == kAXErrorSuccess &&
+              [role isKindOfClass:NSString.class] &&
+              SSPreferNativeEditorPaste(desk.target.bundleIdentifier, role,
+                                        CGPreflightPostEventAccess());
+        }
+        if (preferNativePaste || probe == kAXErrorAttributeUnsupported ||
+            (probe == kAXErrorSuccess && !settable)) {
+          if (!CGPreflightPostEventAccess()) {
+            inserted(@"系統未允許模擬鍵盤輸入，文字已保存在歷史");
+            return;
+          }
+          [desk.pasteDelivery
+                sendText:text
+                validate:validate
+                    post:^NSString * {
+                      usedClipboard = YES;
+                      insertedRange = SSInsertedRange(selectionOf(element), text);
+                      NSInteger flags = goOutputFlags();
+                      if (flags >= 0 && !(flags & SSOutputReturn))
+                        SSPrepareCorrection(gen, desk.target, desk.focus, text);
+                      // The AX request can yield to the other application.
+                      NSString *issue = validate();
+                      if (issue)
+                        return issue;
+                      if (!desk.pasteDelivery.ownsStagedText)
+                        return @"剪貼簿已變更，文字已保存在歷史";
+                      return postKey(pid, kVK_ANSI_V, kCGEventFlagMaskCommand)
+                                 ? nil
+                                 : @"無法建立貼上事件";
+                    }
+              completion:verify];
+          return;
+        }
+        NSString *error = validate();
+        if (!error && probe == kAXErrorSuccess) {
+          insertedRange = SSInsertedRange(selectionOf(element), text);
+          SSPrepareCorrection(gen, desk.target, desk.focus, text);
+          error = validate();
+        }
+        if (!error && probe == kAXErrorSuccess &&
+            AXUIElementSetAttributeValue(element, kAXSelectedTextAttribute,
+                                         (__bridge CFStringRef)text) ==
+                kAXErrorSuccess) {
+          verify(nil);
+          return;
+        }
+        SSStopCorrectionForGeneration(gen);
+        inserted(error ?: @"欄位拒絕輸入，文字已保存在歷史");
+      },
+      ^NSString * {
+        if (usedClipboard && !desk.pasteDelivery.ownsStagedText)
+          return @"剪貼簿已變更，已略過 Enter";
+        NSString *issue = nil;
+        if (fieldReceipt((__bridge AXUIElementRef)desk.focus, insertedRange,
+                         text, target, &issue) != SSReceiptConfirmed)
+          return @"無法確認原欄位內容，已略過 Enter";
+        NSInteger flags = goOutputFlags();
+        if (flags < 0)
+          return @"無法讀取設定，已略過 Enter";
+        if (!(flags & SSOutputReturn) || !(flags & SSOutputPaste))
+          return nil;
+        issue = target();
+        if (issue)
+          return [@"已略過 Enter · " stringByAppendingString:issue];
+        if (usedClipboard && !desk.pasteDelivery.ownsStagedText)
+          return @"剪貼簿已變更，已略過 Enter";
+        if (!CGPreflightPostEventAccess())
+          return @"系統未允許模擬鍵盤輸入，已略過 Enter";
+        SSStopCorrectionForGeneration(gen);
+        return postKey(pid, kVK_Return, 0) ? nil : @"無法建立 Enter 事件";
+      },
+      complete);
+}
+// AppKit runs a modal loop while NSTerminateLater is outstanding. Service
+// pending delivery checks and the quit reply there as well as in normal mode.
+static void onMainRunLoop(void (^block)(void)) {
+  CFRunLoopRef loop = CFRunLoopGetMain();
+  CFRunLoopPerformBlock(loop,
+                        (__bridge CFArrayRef) @[
+                          NSDefaultRunLoopMode, NSModalPanelRunLoopMode,
+                          NSEventTrackingRunLoopMode
+                        ],
+                        block);
+  CFRunLoopWakeUp(loop);
+}
+void nativeShutdownReady(int allow) {
+  onMainRunLoop(^{
+    [desk finishQuit:allow != 0];
+  });
+}
+int nativeBaseline(long long gen, char *s, size_t length, char **message) {
+  @autoreleasepool {
+    NSString *text = [[NSString alloc] initWithBytes:s
+                                              length:length
+                                            encoding:NSUTF8StringEncoding];
+    __block NSString *issue = nil;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    onMainRunLoop(^{
+      insertText(gen, text, ^(NSString *error) {
+        issue = error;
+        dispatch_semaphore_signal(done);
+      });
+    });
+    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+    if (issue) {
+      *message = strdup(issue.UTF8String);
+      return 0;
+    }
+    return 1;
+  }
+}
+void nativeFinish(long long gen, char *s, size_t length, int paste,
+                  char *code) {
+  @autoreleasepool {
+    NSString *text = [[NSString alloc] initWithBytes:s
+                                              length:length
+                                            encoding:NSUTF8StringEncoding],
+             *finalState = str(code);
+    onMainRunLoop(^{
+      [desk stop:gen];
+      void (^finish)(NSString *) = ^(NSString *error) {
+        NSString *state = error ?: finalState;
+        if (!error && desk.verifiedInputGeneration == gen &&
+            [state isEqualToString:@"已存入歷史"])
+          state = paste ? @"已輸入並存入歷史" : @"已輸入原文並存入歷史";
+        nativeStatus((char *)state.UTF8String, 0);
+        desk.target = nil;
+        desk.focus = nil;
+        goReleased(gen);
+      };
+      if (paste)
+        insertText(gen, text, finish);
+      else
+        finish(nil);
+    });
+  }
+}
+NSString *SSYieldProfileShortcuts(void) {
+  if (desk.shortcutsLent)
+    return @"已有另一個候選使用快捷鍵";
+  if (desk.busy || desk.pasteDelivery.pending || !goCanOpenProfile())
+    return @"請等目前工作結束後再開啟其他資料";
+  for (SSGlobalShortcut *binding in
+       @[ desk.recordingShortcut, desk.resultCopyShortcut ]) {
+    if (!binding.activeTrigger)
+      continue;
+    NSString *issue = [binding applyTrigger:binding.activeTrigger
+                                    enabled:NO
+                                       save:nil];
+    if (issue) {
+      [desk reloadShortcut];
+      [desk reloadCopyShortcut];
+      return issue;
+    }
+  }
+  SSStopCorrection();
+  desk.shortcutsLent = YES;
+  [desk.reader stop];
+  [desk updateEscape];
+  desk.panel.shortcutSwitch.enabled = desk.panel.shortcutPicker.enabled =
+      desk.panel.resultCopySettings.enabled = NO;
+  [desk shortcutState:@"另一個候選使用快捷鍵"];
+  return nil;
+}
+void SSResumeProfileShortcuts(void) {
+  if (!desk.shortcutsLent)
+    return;
+  desk.shortcutsLent = NO;
+  [desk updateEscape];
+  desk.panel.shortcutSwitch.enabled = desk.panel.shortcutPicker.enabled = !desk.busy;
+  desk.panel.resultCopySettings.enabled = YES;
+  NSString *activeState = desk.busy ? desk.state : nil;
+  [desk reloadShortcut];
+  [desk reloadCopyShortcut];
+  if (activeState)
+    nativeStatus((char *)activeState.UTF8String, 1);
+}
+void nativeImportProgress(long long files) {
+  dispatch_async(dispatch_get_main_queue(), ^{
+    [desk.importer copiedFiles:files];
+  });
+}
+void nativeOllamaFinished(char *json) {
+  @autoreleasepool {
+    NSDictionary *result=json?[NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:json length:strlen(json)] options:0 error:nil]:nil;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      [desk.writing ollamaFinished:result];
+      if (![result[@"OK"] boolValue]) {
+        NSString *issue = result[@"Message"] ?: @"本機模型操作失敗";
+        nativeNotice((char *)issue.UTF8String);
+      }
+    });
+  }
+}
+void nativeImportResult(char *json) {
+  @autoreleasepool {
+    NSData *data = json ? [NSData dataWithBytes:json length:strlen(json)] : nil;
+    NSDictionary *result = data ? [NSJSONSerialization JSONObjectWithData:data
+                                                                  options:0
+                                                                    error:nil]
+                                : nil;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      [desk.importer finished:result];
+    });
+  }
+}
+void nativeSubtitleDone(long long generation, char *issue) {
+  @autoreleasepool {
+    NSString *message = str(issue);
+    dispatch_async(dispatch_get_main_queue(), ^{
+      [desk.subtitles finished:generation message:message];
+    });
+  }
+}
+void nativeComparisonProgress(long long gen,int n,char *p) {
+  @autoreleasepool {
+    NSString *profile=str(p);
+    dispatch_async(dispatch_get_main_queue(),^{[desk.history comparisonProgress:gen completed:n profile:profile];});
+  }
+}
+void nativeComparisonResult(long long gen,char *json) {
+  @autoreleasepool {
+    NSString *data=json?str(json):nil;
+    dispatch_async(dispatch_get_main_queue(),^{[desk.history comparisonResult:gen data:data];});
+  }
+}
+void nativeHistoryPreview(char *key, char *json) {
+  NSString *token = str(key);
+  NSString *data = json ? str(json) : nil;
+  dispatch_async(dispatch_get_main_queue(), ^{
+    [desk.history receivedPreview:data token:token];
+  });
+}
+void nativeHistoryPage(long long revision, char *json) {
+  NSString *value = json ? str(json) : nil;
+  dispatch_async(dispatch_get_main_queue(), ^{
+    [desk.history receivedPage:value revision:revision];
+  });
+}
+void nativeSpeak(char *s, size_t length) {
+  NSString *text = [[NSString alloc] initWithBytes:s length:length encoding:NSUTF8StringEncoding];
+  [desk.reader read:text];
+}

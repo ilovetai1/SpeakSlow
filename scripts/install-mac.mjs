@@ -23,7 +23,9 @@ function inspectBundle(appPath, execute) {
     throw new Error(`Expected a real app directory without symlink ancestors: ${appPath}`);
   }
   const info = JSON.parse(execute('/usr/bin/plutil', ['-convert', 'json', '-o', '-', path.join(appPath, 'Contents/Info.plist')]));
-  if (info.CFBundleIdentifier !== bundleID || info.CFBundleExecutable !== 'SpeakSlow' ||
+  const goDesktop = info.CFBundleIdentifier === 'com.speakslow.v3.candidate' &&
+    /^3\.\d+\.\d+$/.test(info.CFBundleShortVersionString);
+  if ((!goDesktop && info.CFBundleIdentifier !== bundleID) || info.CFBundleExecutable !== 'SpeakSlow' ||
       typeof info.CFBundleShortVersionString !== 'string' ||
       !fs.statSync(path.join(appPath, 'Contents/MacOS/SpeakSlow')).isFile()) {
     throw new Error(`Not a complete ${bundleID} app: ${appPath}`);

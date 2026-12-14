@@ -179,3 +179,14 @@ test('real macOS signing, ditto, replacement and cleanup work in isolated tempor
   assert.ok(fs.existsSync(f.archive)); assertNoStaging(f);
   assert.equal(cleanupMacApps({ root: f.root, destination: f.destination }).installedUnchanged, true);
 });
+
+test('only v3 can use the Go desktop identity when replacing v2', async t => {
+  const f = fixture(t), { installMacApp } = await installer;
+  makeApp(f.source, 'go', 'com.speakslow.v3.candidate');
+  assert.throws(() => installMacApp(f), /Not a complete/);
+  const manifest = path.join(f.source, 'Contents/Info.plist');
+  const info = JSON.parse(fs.readFileSync(manifest, 'utf8'));
+  fs.writeFileSync(manifest, JSON.stringify({ ...info, CFBundleShortVersionString: '3.0.0' }));
+  assert.equal(installMacApp(f).version, '3.0.0');
+  assert.equal(installedPayload(f), 'go');
+});

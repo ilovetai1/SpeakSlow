@@ -1,0 +1,4 @@
+opencc-js 1.4.1
+https://registry.npmjs.org/opencc-js/-/opencc-js-1.4.1.tgz
+sha512-2lPLcrg7cnh1ATSduOxhnk/jq6KlR6w+5Ihl4wF7Z5e5Rva4vxTyugV5rZ7EiUCOZl+EDOLetIix+BhgYDCC+A==
+Member: dist/umd/cn2t.js (gzip-compressed for embedding)

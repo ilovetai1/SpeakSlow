@@ -57,3 +57,11 @@ test('observer is off by default, requires proof, stops on field change and igno
   await f.m.prepare('台灣'); f.context.reader.request=async()=>({status:'focus_changed'}); await f.m.inserted();assert.equal(f.m.observer,null);
   let resolve; f.context.reader.request=()=>new Promise(r=>resolve=r); const late=f.m.prepare('台灣');f.m.stop();resolve(base);assert.equal((await late).status,'off');assert.equal(f.m.observer,null);
 });
+
+test('a dotted capital I in an app term does not shadow a global ASCII I', () => {
+  const { m, db } = fixture();
+  db.addDictionaryEntry('iz', '乙方');
+  m.addCandidate({ original: 'İz', replacement: '甲方' }, 'com.fixture.editor');
+  m.decide(m.queue()[0].id, 'approve', 'app');
+  assert.equal(m.apply('İz iz IZ iZ', 'com.fixture.editor').text, '甲方 乙方 乙方 乙方');
+});

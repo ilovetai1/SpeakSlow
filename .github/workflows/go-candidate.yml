@@ -1,0 +1,70 @@
+name: macOS Go candidate
+
+on:
+  workflow_dispatch:
+    inputs:
+      long_speech:
+        description: 'Run the synthetic 30-minute file on a runner with zh-TW Apple Speech and the Eddy Taiwan voice installed'
+        type: boolean
+        default: false
+  pull_request:
+    paths:
+      - 'desktop/**'
+      - 'src/helpers/builtinEmojis.json'
+      - 'native/TextConvert.swift'
+      - 'native/MediaPCM.swift'
+      - 'native/AppleSpeech.swift'
+      - 'native/AppleFoundationModels.swift'
+      - 'scripts/build-go-candidate.sh'
+      - 'scripts/accept-go-long-mac.py'
+      - 'scripts/mac-correction-fixture.m'
+      - 'scripts/mac-indicator-probe.m'
+      - 'scripts/mac-pasteboard-probe.m'
+      - 'scripts/mac-dictation-receiver.swift'
+      - 'scripts/summarize-receiver.py'
+      - 'scripts/measure-mac-receiver.py'
+      - 'scripts/test-mac-receiver-pair.py'
+      - 'scripts/measure-mac-go-idle.py'
+      - 'scripts/test-mac-delivery.py'
+      - '.github/workflows/go-candidate.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  synthetic:
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: desktop/go.mod
+          cache-dependency-path: desktop/go.sum
+      - name: Build and verify Mac candidate
+        run: scripts/build-go-candidate.sh
+      - name: Synthetic PCM, history, migration, text and subtitle contracts
+        working-directory: desktop
+        env:
+          SPEAKSLOW_TEST_MEDIA_RESOURCES: ${{ github.workspace }}/out/v3-build/current.app/Contents/Resources
+          SPEAKSLOW_TEST_TEXT_RESOURCES: ${{ github.workspace }}/out/v3-build/current.app/Contents/Resources
+        run: go test -race -count=1 -v ./...
+      - name: Check Mac indicator geometry and microphone fallback policy
+        run: |
+          xcrun clang -fobjc-arc -framework Cocoa -framework CoreGraphics \
+            scripts/mac-indicator-probe.m desktop/indicator_darwin.m desktop/microphone_darwin.m \
+            -o out/v3-build/indicator-contracts
+          out/v3-build/indicator-contracts --contracts
+      - name: Check private pasteboard delivery and receiver accounting
+        run: python3 scripts/test-mac-delivery.py
+      - name: Check paired receiver phases and actual local text notifications
+        run: python3 scripts/test-mac-receiver-pair.py
+      - name: Transcribe synthetic 30-minute files with and without audio retention
+        if: github.event_name == 'workflow_dispatch' && inputs.long_speech
+        run: python3 scripts/accept-go-long-mac.py --report "$RUNNER_TEMP/speakslow-long.json"
+      - name: Retain synthetic timing, memory and receipt measurements
+        if: github.event_name == 'workflow_dispatch' && inputs.long_speech
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-synthetic-long
+          path: ${{ runner.temp }}/speakslow-long.json
+          if-no-files-found: error

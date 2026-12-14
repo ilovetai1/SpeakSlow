@@ -1,0 +1,107 @@
+// xcrun clang -fobjc-arc -framework AppKit scripts/mac-controls-probe.m \
+//     desktop/controls_darwin.m -o /tmp/controls-probe
+// Run with a writable directory to save optional, synthetic offscreen previews.
+#import "../desktop/controls_darwin.h"
+
+static void require(BOOL ok, NSString *what) {
+  if (!ok) {
+    fprintf(stderr, "failed: %s\n", what.UTF8String);
+    exit(1);
+  }
+}
+
+static void preview(SSControlsView *view, NSString *directory, NSString *name) {
+  if (!directory)
+    return;
+  [view layoutSubtreeIfNeeded];
+  NSView *frame = view.window.contentView.superview;
+  NSBitmapImageRep *bitmap =
+      [frame bitmapImageRepForCachingDisplayInRect:frame.bounds];
+  [frame cacheDisplayInRect:frame.bounds toBitmapImageRep:bitmap];
+  NSData *png = [bitmap representationUsingType:NSBitmapImageFileTypePNG
+                                     properties:@{}];
+  require([png writeToFile:[directory stringByAppendingPathComponent:name]
+                atomically:YES],
+          @"preview");
+}
+
+static void exercise(NSString *appearance, NSString *directory) {
+  @autoreleasepool {
+    SSControlsView *view = [[SSControlsView alloc] initWithTarget:NSApp];
+    NSWindow *window = [[NSWindow alloc]
+        initWithContentRect:view.bounds
+                  styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
+                    backing:NSBackingStoreBuffered
+                      defer:NO];
+    window.releasedWhenClosed = NO;
+    window.appearance = [NSAppearance appearanceNamed:appearance];
+    window.title = @"SpeakSlow 3 · 語音輸入";
+    window.subtitle = @"示範";
+    window.contentView = view;
+    [view showStatus:@"就緒"];
+    view.shortcutHint.stringValue =
+        @"在輸入欄按 Control + Option + 空白鍵 錄音／定稿，Esc 取消。";
+    view.shortcutSwitch.state = NSControlStateValueOn;
+    view.pasteSwitch.state = NSControlStateValueOn;
+    view.stopReadingButton.enabled = NO;
+    [view.shortcutPicker addItemWithTitle:@"Control + Option + 空白鍵"];
+    [view.micPicker addItemWithTitle:@"系統預設"];
+    [view showMicrophoneAccess:@"已允許" accessibility:YES];
+    [view showResult:@"" provisional:NO];
+    NSButton *copyButton = nil;
+    NSMutableSet *actions = [NSMutableSet set];
+    for (NSView *element in view.subviews) {
+      require(NSContainsRect(view.bounds, element.frame),
+              @"outside control frame");
+      require(![element isKindOfClass:NSScrollView.class],
+              @"eager text system");
+      if ([element isKindOfClass:NSButton.class]) {
+        NSButton *control = (NSButton *)element;
+        if ([control.title isEqual:@"複製結果"])
+          copyButton = control;
+        require(control.action && control.target == NSApp, @"button not wired");
+        [actions addObject:NSStringFromSelector(control.action)];
+      }
+    }
+    require(copyButton && !copyButton.enabled, @"empty copy");
+    require(actions.count == 18,
+            [NSString stringWithFormat:@"actions: %@", actions]);
+    preview(view, directory,
+            [appearance stringByAppendingString:@"-ready.png"]);
+    NSString *text = @"下週三的討論改到下午三點。請把這次會議的重點整理成一頁，"
+                     @"讓大家會前先看。";
+    [view showResult:text provisional:YES];
+    NSScrollView *scroll = (NSScrollView *)view.subviews.lastObject;
+    require([scroll isKindOfClass:NSScrollView.class] && !copyButton.enabled,
+            @"preview");
+    NSTextView *body = scroll.documentView;
+    require([body.string isEqual:text] && !body.editable && body.selectable,
+            @"text readback");
+    [view showResult:text provisional:NO];
+    require(copyButton.enabled && scroll == view.subviews.lastObject, @"reuse");
+    view.fileResultsButton.hidden = NO;
+    [view showStatus:@"音檔已存入歷史"];
+    view.micNote.stringValue = @"指定裝置未連接，本次錄音將嘗試系統預設。";
+    [view showMicrophoneAccess:@"待詢問" accessibility:NO];
+    preview(view, directory,
+            [appearance stringByAppendingString:@"-result.png"]);
+    [view showResult:@"" provisional:NO];
+    require(!scroll.superview && !copyButton.enabled, @"discard stale result");
+    [window close];
+  }
+}
+
+int main(int argc, char **argv) {
+  @autoreleasepool {
+    [NSApplication sharedApplication];
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    for (NSString *mode in @[
+           NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
+           NSAppearanceNameAccessibilityHighContrastAqua,
+           NSAppearanceNameAccessibilityHighContrastDarkAqua
+         ])
+      exercise(mode, argc == 2 ? @(argv[1]) : nil);
+    puts("PASS: four appearances, target/action wiring, lazy result, preview, "
+         "copy, clear");
+  }
+}

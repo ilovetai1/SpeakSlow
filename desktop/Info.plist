@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>com.speakslow.v3.candidate</string>
+<key>CFBundleDisplayName</key><string>SpeakSlow 3 Candidate</string>
+<key>CFBundleDocumentTypes</key><array><dict><key>CFBundleTypeName</key><string>Audio</string><key>CFBundleTypeRole</key><string>Viewer</string><key>LSHandlerRank</key><string>Alternate</string><key>LSItemContentTypes</key><array><string>public.audio</string></array></dict></array>
+<key>CFBundleName</key><string>SpeakSlow 3 Candidate</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleExecutable</key><string>SpeakSlow</string>
+<key>CFBundleIconFile</key><string>icon.icns</string>
+<key>CFBundleShortVersionString</key><string>3.0.0</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>LSMinimumSystemVersion</key><string>27.0</string>
+<key>LSUIElement</key><true/>
+<key>NSMicrophoneUsageDescription</key><string>將你啟動的口述轉為文字。</string>
+<key>NSSpeechRecognitionUsageDescription</key><string>在這部 Mac 上辨識臺灣繁體中文口述。</string>
+</dict></plist>

@@ -42,18 +42,24 @@ def get_log_path():
     os.makedirs(log_dir, exist_ok=True)
     return os.path.join(log_dir, "sherpa_server.log")
 
-log_file_path = get_log_path()
+# Candidate host reports bounded protocol errors itself. Native exceptions can
+# include input fragments, so keep Python diagnostics off disk in that mode.
+if os.environ.get("SPEAKSLOW_GO_CANDIDATE") == "1":
+    logging.disable(logging.CRITICAL)
+    logger = logging.getLogger(__name__)
+else:
+    log_file_path = get_log_path()
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s - %(levelname)s - %(message)s",
-    handlers=[
-        logging.FileHandler(log_file_path, encoding="utf-8"),
-        logging.StreamHandler(),
-    ],
-)
-logger = logging.getLogger(__name__)
-logger.info(f"Sherpa-ONNX 服務器日誌文件: {log_file_path}")
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s - %(levelname)s - %(message)s",
+        handlers=[
+            logging.FileHandler(log_file_path, encoding="utf-8"),
+            logging.StreamHandler(),
+        ],
+    )
+    logger = logging.getLogger(__name__)
+    logger.info(f"Sherpa-ONNX 服務器日誌文件: {log_file_path}")
 
 
 def add_punctuation(text):
@@ -335,7 +341,12 @@ class SherpaServer:
         # 轉 ASCII：先試 8.3 短檔名；仍含非 ASCII（中文帳號 + 8.3 關閉）則複製到 ProgramData
         result = self._to_ascii_path(result)
         if result and any(ord(c) >= 128 for c in result):
-            result = self._copy_models_to_ascii(result)
+            if os.environ.get("SPEAKSLOW_GO_CANDIDATE") == "1":
+                # Leave a parallel 2.x installation's ProgramData cache alone.
+                if os.name == "nt":
+                    raise RuntimeError("candidate_models_require_ascii_path")
+            else:
+                result = self._copy_models_to_ascii(result)
         return result
 
     @staticmethod
