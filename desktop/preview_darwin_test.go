@@ -12,6 +12,23 @@ import (
 	"time"
 )
 
+func TestDefaultAppleDictationAndExplicitOverrides(t *testing.T) {
+	s := testStore(t)
+	for _, profile := range []string{"", "accurate", "responsive", "dictation"} {
+		want := profile
+		if profile == "" {
+			want = "dictation"
+		} else {
+			mustOK(t, s.set("apple_response_profile", profile))
+		}
+		o, err := s.options()
+		mustOK(t, err)
+		if o.profile != want || o.polish || !o.paste || o.enter {
+			t.Fatalf("profile=%q, want %q, polish=%v paste=%v enter=%v", o.profile, want, o.polish, o.paste, o.enter)
+		}
+	}
+}
+
 // Drive the production live PCM queue at 16 kHz. No microphone or global
 // input event participates. Keep the stream open until we check the database.
 func TestLiveSyntheticApplePreviewBeforeStop(t *testing.T) {

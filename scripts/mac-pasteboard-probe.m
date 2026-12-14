@@ -558,11 +558,21 @@ static void outputPolicyTrials(NSPasteboard *board) {
   waitFor(^BOOL { return captures && !current; }, 1);
   require(reads == 2 && captures == 1, "failed to acquire delayed focus");
 
-  require(SSPreferNativeEditorPaste(@"com.openai.codex", @"AXTextArea", YES),
-          "Codex composer did not choose native Paste");
-  require(!SSPreferNativeEditorPaste(@"com.openai.codex", @"AXGroup", YES) &&
-          !SSPreferNativeEditorPaste(@"com.openai.codex", @"AXTextArea", NO),
-          "Codex must have an editor and keyboard permission");
+  for (NSString *app in @[@"com.stablyai.orca", @"com.tinyspeck.slackmacgap", @"com.openai.codex"]) {
+    require(SSElectronComposer(app), "missing Electron focus preparation");
+    require(SSPreferNativeEditorPaste(app, @"AXTextField", YES) ==
+            ![app isEqualToString:@"com.openai.codex"], "single-line editor route changed");
+    require(SSPreferNativeEditorPaste(app, @"AXTextArea", YES),
+            "Electron composer did not choose native Paste");
+    require(!SSPreferNativeEditorPaste(app, @"AXGroup", YES) &&
+            !SSPreferNativeEditorPaste(app, @"AXSecureTextField", YES) &&
+            !SSPreferNativeEditorPaste(app, @"AXTextArea", NO),
+            "Electron Paste requires a text editor and keyboard permission");
+  }
+  require(!SSElectronComposer(@"company.thebrowser.Browser") && !SSElectronComposer(nil),
+          "unrelated app must not enable Electron accessibility");
+  require(!SSPreferNativeEditorPaste(@"company.thebrowser.Browser", @"AXTextArea", YES),
+          "Arc must keep the existing delivery route");
 
   receiptTrial(NO, NO, 0, NO);
   receiptTrial(NO, YES, 0, NO);

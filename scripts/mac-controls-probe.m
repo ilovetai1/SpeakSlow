@@ -11,13 +11,20 @@ static void require(BOOL ok, NSString *what) {
 }
 
 static void preview(NSView *view, NSString *directory, NSString *name) {
-  if (!directory)
+  if (!directory && ![view isKindOfClass:SSSettingsView.class])
     return;
   [view layoutSubtreeIfNeeded];
   NSView *frame = view.window.contentView.superview;
   NSBitmapImageRep *bitmap =
       [frame bitmapImageRepForCachingDisplayInRect:frame.bounds];
   [frame cacheDisplayInRect:frame.bounds toBitmapImageRep:bitmap];
+  if ([view isKindOfClass:SSSettingsView.class]) {
+    // Sample the empty sidebar below navigation, away from rounded corners.
+    NSColor *background = [bitmap colorAtX:bitmap.pixelsWide / 10 y:bitmap.pixelsHigh * 4 / 5];
+    require(background.alphaComponent == 1, @"wallpaper visible through settings sidebar");
+  }
+  if (!directory)
+    return;
   NSData *png = [bitmap representationUsingType:NSBitmapImageFileTypePNG
                                      properties:@{}];
   require([png writeToFile:[directory stringByAppendingPathComponent:name]
@@ -27,6 +34,16 @@ static void preview(NSView *view, NSString *directory, NSString *name) {
 
 static void exercise(NSString *appearance, NSString *directory) {
   @autoreleasepool {
+    NSMenu *menu = SSStatusMenu(NSApp);
+    NSArray *titles = @[@"控制面板", @"設定…", @"結束"];
+    NSArray *menuActions = @[@"showControls:", @"showSettings:", @"quit:"];
+    require(menu.numberOfItems == titles.count, @"status menu size");
+    for (NSInteger i = 0; i < menu.numberOfItems; i++) {
+      NSMenuItem *item = [menu itemAtIndex:i];
+      require([item.title isEqual:titles[i]] && item.target == NSApp &&
+              item.action == NSSelectorFromString(menuActions[i]), @"status menu action");
+    }
+    require([menu.itemArray[1].keyEquivalent isEqual:@","], @"settings shortcut");
     SSControlsView *view = [[SSControlsView alloc] initWithTarget:NSApp];
     NSWindow *window = [[NSWindow alloc]
         initWithContentRect:view.bounds
@@ -44,6 +61,9 @@ static void exercise(NSString *appearance, NSString *directory) {
         @"點擊麥克風或按 右 Option 開始錄音";
     [view showStats:18 characters:526];
     SSSettingsView *settings = [[SSSettingsView alloc] initWithTarget:NSApp];
+    require([settings.mode.selectedItem.representedObject isEqual:@"dictation"] &&
+            [[settings.mode.itemArray valueForKey:@"representedObject"]
+                isEqual:@[@"dictation", @"accurate", @"responsive"]], @"Apple mode order");
     settings.shortcutSwitch.state = NSControlStateValueOn;
     settings.pasteSwitch.state = NSControlStateValueOn;
     [settings.shortcutPicker addItemWithTitle:@"右 Option"];

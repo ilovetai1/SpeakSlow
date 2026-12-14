@@ -12,11 +12,26 @@ Mac 版使用 Apple 原生語音辨識；Windows／Linux 保留 Sherpa（sherpa-
 
 </div>
 
-## SpeakSlow 3.0.2 for macOS
+## SpeakSlow 3.0.3 for macOS
 
-[下載正式版](https://github.com/ilovetai1/SpeakSlow/releases/tag/macos-3.0.2) · [系統需求、安裝與建置](docs/V3_GO_ACCEPTANCE.md)
+[下載正式版](https://github.com/ilovetai1/SpeakSlow/releases/tag/macos-3.0.3) · [系統需求、安裝與建置](docs/V3_GO_ACCEPTANCE.md)
 
 本次發行支援 macOS 27 以上的 Apple Silicon Mac，採用 Go、AppKit 和 Apple Speech。以下 2.x 文件保留供舊版參考。
+
+## macOS 3.0.3 語音模式
+
+預設使用 Apple 聽寫（DictationTranscriber，zh-TW）。若已手動選過模式，更新後沿用原選擇。可從「設定 → 輸入 → Apple 語音模式」切換聽寫、準確或快速回應。自動潤稿預設關閉。若聽寫資產尚未安裝，請使用同頁的「下載中文語音資產」。
+
+## macOS 第 3 版發行前驗收
+
+每次發布都要在已登入桌面的 Apple Silicon Mac 上驗證實際安裝包。使用 macOS 27 以上、Python 3.11 以上、Xcode、Orca CLI 和已安裝的繁中語音資源。確認測試機允許 SpeakSlow 使用麥克風及輔助使用，然後正常結束 SpeakSlow。
+
+- 執行 `npm run lint:mac:release` 可單獨驗收，不會發布。
+- 正式發布前先確認已安裝版本對應 GitHub 上的 `macos-X.Y.Z` 標籤。執行 `npm run release:mac:v3 -- release-notes.md`，傳入該版說明檔。此指令重新驗收，全部通過才會在 ilovetai1/SpeakSlow 建立 Release 並上傳 ZIP 和 SHA256SUMS.txt。請勿直接從網頁或 gh 跳過檢查。
+
+控制面板關閉及開啟各使用一份全新暫存設定。每次看到接收欄位，按右 Option 開始，念出提示句，再按右 Option 停止。不要手動貼上、切換視窗或按 Enter。必須實際收到非空文字，與唯一新增的歷史紀錄相符，且只產生一筆提交紀錄。失敗、取消或逾時均停止發布。結束後重新開啟平常的 SpeakSlow。
+
+CI 測試任一輪失敗時發布指令是否會中止，並檢查簽章及 Codex 貼上路徑。實機驗收使用獨立 AppKit 輸入欄位，無法取代 Codex 對話框的實際相容性驗收。
 
 ## 2.x 版本與取得方式
 

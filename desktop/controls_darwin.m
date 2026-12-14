@@ -1,6 +1,14 @@
 #import "controls_darwin.h"
 #import <CoreText/CoreText.h>
 
+NSMenu *SSStatusMenu(id target) {
+  NSMenu *menu = [NSMenu new];
+  [menu addItemWithTitle:@"控制面板" action:@selector(showControls:) keyEquivalent:@""].target = target;
+  [menu addItemWithTitle:@"設定…" action:@selector(showSettings:) keyEquivalent:@","].target = target;
+  [menu addItemWithTitle:@"結束" action:@selector(quit:) keyEquivalent:@""].target = target;
+  return menu;
+}
+
 // The v2 panel is 472 x 470 including a 32 pt transparent gutter.
 // AppKit supplies the shadow outside the 408 x 406 content bounds.
 static NSColor *rgb(unsigned n) {
@@ -277,7 +285,6 @@ static NSView *page(NSTabView *tabs, NSString *title) {
   gradient(rounded(self.bounds,16),tone(0xf8fafc,0x111827),tone(0xf3f4f6,0x1f2937));
   [tone(0xffffff,0x1f2937) setFill];
   NSRectFill(NSMakeRect(0,0,800,66));
-  [[tone(0xffffff,0x1f2937) colorWithAlphaComponent:.5] setFill];
   NSRectFill(NSMakeRect(0,66,176,454));
   [tone(0xe5e7eb,0x374151) setFill];
   NSRectFill(NSMakeRect(0,65,800,1));
@@ -346,7 +353,7 @@ static NSView *page(NSTabView *tabs, NSString *title) {
 
   label(input, @"Apple 語音模式", NSMakeRect(4, 195, 150, 22), 13, NSFontWeightRegular, ink);
   _mode = picker(input, target, @selector(selectMode:), @"Apple 語音模式", 187);
-  for (NSArray *row in @[@[@"準確", @"accurate"], @[@"快速回應", @"responsive"], @[@"聽寫", @"dictation"]]) {
+  for (NSArray *row in @[@[@"聽寫（預設）", @"dictation"], @[@"準確", @"accurate"], @[@"快速回應", @"responsive"]]) {
     [_mode addItemWithTitle:row[0]];
     _mode.lastItem.representedObject = row[1];
   }
@@ -388,7 +395,7 @@ static NSView *page(NSTabView *tabs, NSString *title) {
   [_opacity setAccessibilityLabel:@"視窗透明度"];
   [general addSubview:_opacity];
   _opacityLabel = label(general, @"100%", NSMakeRect(402, 190, 58, 22), 13, NSFontWeightRegular, ink);
-  label(general, @"從選單列的「聲慢³」可隨時開啟控制面板和設定。", NSMakeRect(30, 244, 440, 20), 12, NSFontWeightRegular, muted);
+  label(general, @"點選選單列的 SpeakSlow 圖示，即可開啟控制面板和設定。", NSMakeRect(30, 244, 440, 20), 12, NSFontWeightRegular, muted);
   _switches = items;
   NSView *access = page(tabs, @"權限與關於");
   label(access, @"系統權限", NSMakeRect(26, 21, 430, 20), 14, NSFontWeightSemibold, ink);

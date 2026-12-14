@@ -83,9 +83,8 @@ static void setOption(NSString *key, NSString *v) {
 @end
 
 @interface Desktop
-    : NSObject <NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate>
+    : NSObject <NSApplicationDelegate, NSWindowDelegate>
 @property NSStatusItem *item;
-@property NSMenu *menu;
 @property NSString *state;
 @property SSWorkIndicator *indicator;
 @property SSPasteboardDelivery *pasteDelivery;
@@ -165,7 +164,7 @@ static id focused(NSRunningApplication *app) {
 // Electron may not publish its web editor until assistive technology
 // requests the accessibility tree. Start that work before the hotkey.
 static void prepareComposer(NSRunningApplication *app) {
-  if (![app.bundleIdentifier isEqualToString:@"com.openai.codex"] ||
+  if (!SSElectronComposer(app.bundleIdentifier) ||
       app.terminated || !AXIsProcessTrusted() ||
       NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != app.processIdentifier)
     return;
@@ -224,10 +223,12 @@ static NSArray<AVCaptureDevice *> *devices(void) {
                                        DISPATCH_QUEUE_SERIAL);
   self.item = [[NSStatusBar systemStatusBar]
       statusItemWithLength:NSVariableStatusItemLength];
-  self.item.button.title = @"聲慢³";
-  self.menu = [[NSMenu alloc] init];
-  self.menu.delegate = self;
-  self.item.menu = self.menu;
+  NSImage *trayIcon = [NSImage imageNamed:@"trayTemplate"];
+  trayIcon.template = YES;
+  self.item.button.image = trayIcon;
+  self.item.button.toolTip = @"聲聲慢";
+  [self.item.button setAccessibilityLabel:@"SpeakSlow"];
+  self.item.menu = SSStatusMenu(self);
   __weak Desktop *owner = self;
   self.recordingShortcut =
       [[SSGlobalShortcut alloc] initWithSignature:'SpV3'
@@ -275,6 +276,8 @@ static NSArray<AVCaptureDevice *> *devices(void) {
   [NSWorkspace.sharedWorkspace.notificationCenter
       addObserver:self selector:@selector(frontChanged:)
              name:NSWorkspaceDidActivateApplicationNotification object:nil];
+  NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+  if (SSChatEditor(front.bundleIdentifier)) prepareComposer(front);
   if ([option(@"show_controls_on_launch") isEqual:@"true"])
     [self showControls:nil];
 }
@@ -783,28 +786,6 @@ static NSArray<AVCaptureDevice *> *devices(void) {
   i.target = self;
   i.representedObject = value;
 }
-- (void)menuNeedsUpdate:(NSMenu *)m {
-  [m removeAllItems];
-  [self add:@"語音輸入控制面板"
-      action:@selector(showControls:)
-       value:nil
-        menu:m];
-  [self add:self.state action:NULL value:nil menu:m];
-  [self add:@"開始／停止錄音" action:@selector(toggle:) value:nil menu:m];
-  if (self.busy)
-    [self add:@"取消錄音　Esc" action:@selector(cancel:) value:nil menu:m];
-  [m addItem:NSMenuItem.separatorItem];
-  [self add:@"字幕匯出" action:@selector(showSubtitles:) value:nil menu:m];
-  [self add:@"轉錄音檔…" action:@selector(openAudio:) value:nil menu:m];
-  [self add:@"音檔處理結果" action:@selector(showFileResults:) value:nil menu:m];
-  [self add:@"複製本次辨識結果" action:@selector(copyResult:) value:nil menu:m];
-  [self add:@"歷史紀錄" action:@selector(history:) value:nil menu:m];
-  [self add:@"重新辨識上次中斷錄音" action:@selector(retry:) value:nil menu:m];
-  [m addItem:NSMenuItem.separatorItem];
-  [self add:@"設定…" action:@selector(showSettings:) value:nil menu:m];
-  m.itemArray.lastObject.keyEquivalent = @",";
-  [self add:@"結束 SpeakSlow 3" action:@selector(quit:) value:nil menu:m];
-}
 - (void)showSubtitles:(id)sender {
   if (!self.subtitles)
     self.subtitles = [SSSubtitleWindow new];
@@ -1011,7 +992,7 @@ static NSArray<AVCaptureDevice *> *devices(void) {
     self.generation = gen;
     self.target = front;
     self.focus = focused(front);
-    if (!self.focus && [front.bundleIdentifier isEqualToString:@"com.openai.codex"]) {
+    if (!self.focus && SSElectronComposer(front.bundleIdentifier)) {
       prepareComposer(front);
       // Only retry during startup, never acquire a new target at delivery.
       NSUInteger activation = self.activationCount;
@@ -1287,6 +1268,21 @@ static BOOL targetIsCurrent(void) {
          desk.target.processIdentifier ==
              NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
 }
+static BOOL readableChatField(AXUIElementRef field) {
+  // Password fields may expose AXTextField with a secure subrole.
+  for (NSString *key in @[@"AXSubrole", @"AXProtectedContent"]) {
+    CFTypeRef raw = NULL;
+    AXError error = AXUIElementCopyAttributeValue(field, (__bridge CFStringRef)key, &raw);
+    id value = CFBridgingRelease(raw);
+    if (error == kAXErrorNoValue || error == kAXErrorAttributeUnsupported) continue;
+    if (error != kAXErrorSuccess) return NO;
+    if ([key isEqualToString:@"AXSubrole"]) {
+      if (![value isKindOfClass:NSString.class] || [value isEqual:@"AXSecureTextField"]) return NO;
+    } else if (![value isKindOfClass:NSNumber.class] || [value boolValue]) return NO;
+  }
+  return YES;
+}
+
 // Inspect the selection and only the range we just inserted. Reading the
 // entire value would expose unrelated contents of the destination document.
 static NSRange selectionOf(AXUIElementRef field) {
@@ -1415,18 +1411,27 @@ static void insertText(long long gen, NSString *text,
         Boolean settable = false;
         AXError probe = AXUIElementIsAttributeSettable(
             element, kAXSelectedTextAttribute, &settable);
+        NSString *bundle = desk.target.bundleIdentifier;
+        if (SSChatEditor(bundle) && !readableChatField(element)) {
+          inserted(@"無法確認欄位可安全輸入，文字已保存在歷史");
+          return;
+        }
         BOOL preferNativePaste = NO;
-        if (probe == kAXErrorSuccess && settable &&
-            ([desk.target.bundleIdentifier isEqualToString:@"com.apple.TextEdit"] ||
-             [desk.target.bundleIdentifier isEqualToString:@"com.openai.codex"])) {
+        if (SSChatEditor(bundle) ||
+            (probe == kAXErrorSuccess && settable &&
+             ([bundle isEqualToString:@"com.apple.TextEdit"] || SSElectronComposer(bundle)))) {
           CFTypeRef rawRole = NULL;
           AXError roleError = AXUIElementCopyAttributeValue(
               element, kAXRoleAttribute, &rawRole);
           id role = CFBridgingRelease(rawRole);
-          preferNativePaste = roleError == kAXErrorSuccess &&
-              [role isKindOfClass:NSString.class] &&
-              SSPreferNativeEditorPaste(desk.target.bundleIdentifier, role,
-                                        CGPreflightPostEventAccess());
+          BOOL knownRole = roleError == kAXErrorSuccess && [role isKindOfClass:NSString.class];
+          if (SSChatEditor(bundle) &&
+              (!knownRole || !SSPreferNativeEditorPaste(bundle, role, YES))) {
+            inserted(@"未確認訊息輸入欄位，文字已保存在歷史");
+            return;
+          }
+          preferNativePaste = knownRole &&
+              SSPreferNativeEditorPaste(bundle, role, CGPreflightPostEventAccess());
         }
         if (preferNativePaste || probe == kAXErrorAttributeUnsupported ||
             (probe == kAXErrorSuccess && !settable)) {

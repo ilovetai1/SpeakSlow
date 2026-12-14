@@ -16,6 +16,11 @@ on:
       - 'native/AppleSpeech.swift'
       - 'native/AppleFoundationModels.swift'
       - 'scripts/build-go-candidate.sh'
+      - 'scripts/release-mac-v3.py'
+      - 'scripts/test-release-mac-v3.py'
+      - 'scripts/install-mac.mjs'
+      - 'test/mac-install.test.js'
+      - 'package.json'
       - 'scripts/accept-go-long-mac.py'
       - 'scripts/mac-correction-fixture.m'
       - 'scripts/mac-indicator-probe.m'
@@ -32,6 +37,17 @@ permissions:
   contents: read
 
 jobs:
+  release-policy:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Reject missing or failed panel receipts and signing regressions
+        run: |
+          python3 scripts/test-release-mac-v3.py
+          node --test test/mac-install.test.js
   synthetic:
     runs-on: xcode-27
     steps:

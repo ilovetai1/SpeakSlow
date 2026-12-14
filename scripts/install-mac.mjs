@@ -129,18 +129,35 @@ export function cleanupMacApps({ root = projectRoot, destination = installedApp,
   return { installedApp: destination, version: info.CFBundleShortVersionString, removed, installedUnchanged: true };
 }
 
-export function installMacApp({ root = projectRoot, destination = installedApp, source, identity, execute = run } = {}) {
+export function installMacApp({ root = projectRoot, destination = installedApp, source, identity, migrateIdentity = false, execute = run } = {}) {
   root = fs.realpathSync(root);
   source = path.resolve(source || path.join(root, 'dist/mac-arm64/SpeakSlow.app'));
   assertProjectApp(source, root, destination);
   const info = inspectBundle(source, execute);
-  if (fs.existsSync(destination)) inspectBundle(destination, execute);
+  const installed = fs.existsSync(destination) && inspectBundle(destination, execute);
   // Preflight every candidate before signing, copying or replacing anything.
   const apps = planCleanup(root, destination, execute);
   if (!apps.includes(source)) throw new Error(`Source is outside the managed project cleanup scope: ${source}`);
   assertNotRunning([...apps, destination], execute);
   if (identity) execute(process.execPath, [path.join(root, 'scripts/sign-mac-development.mjs'), source, identity]);
   verifySignature(source, execute);
+  // A valid new signature alone does not preserve macOS Accessibility grants.
+  if (installed && installed.CFBundleIdentifier === 'com.speakslow.v3.candidate') {
+    if (info.CFBundleIdentifier !== installed.CFBundleIdentifier)
+      throw new Error('Cannot replace the v3 signing identity with a different bundle ID.');
+    if (migrateIdentity) {
+      if (!identity || identity === '-') throw new Error('Migration requires a persistent signing identity.');
+    } else {
+      const output = execute('/usr/bin/codesign', ['-d', '-r-', destination]);
+      const requirement = output.match(/^#? ?designated => (.+)$/m)?.[1];
+      if (!requirement) throw new Error('Cannot determine installed signing identity.');
+      try {
+        execute('/usr/bin/codesign', ['--verify', '-R=' + requirement, source]);
+      } catch (cause) {
+        throw new Error('New build does not match the installed signing identity. Installation stopped to protect Accessibility access. For a one-time migration use --migrate-identity --identity <certificate SHA-1> and reauthorize SpeakSlow.', { cause });
+      }
+    }
+  }
   const expected = fingerprint(source).sha256;
   const stage = fs.mkdtempSync(path.join(path.dirname(destination), '.speakslow-install-'));
   const stagedApp = path.join(stage, 'SpeakSlow.app');
@@ -167,18 +184,18 @@ export function installMacApp({ root = projectRoot, destination = installedApp, 
 export function main(args = process.argv.slice(2)) {
   const { values } = parseArgs({ args, options: {
     source: { type: 'string' }, identity: { type: 'string' },
-    'cleanup-only': { type: 'boolean' }, help: { type: 'boolean' },
+    'migrate-identity': { type: 'boolean' }, 'cleanup-only': { type: 'boolean' }, help: { type: 'boolean' },
   } });
   if (values.help) {
-    process.stdout.write('Usage: npm run install:mac -- [--source /absolute/project/path/SpeakSlow.app] [--identity "-"]\n' +
+    process.stdout.write('Usage: npm run install:mac -- [--source /absolute/project/path/SpeakSlow.app] [--identity <certificate SHA-1>] [--migrate-identity]\n' +
       '       npm run install:mac -- --cleanup-only\n' +
       'Destination: /Applications/SpeakSlow.app. Successful installation removes project .app copies; DMG/ZIP files are kept.\n' +
       'Close SpeakSlow before installing. --identity delegates local development signing (no notarization).\n');
     return;
   }
   if (process.platform !== 'darwin') throw new Error('This installer only supports macOS.');
-  if (values['cleanup-only'] && (values.source || values.identity)) throw new Error('--cleanup-only cannot be combined with --source or --identity.');
-  const report = values['cleanup-only'] ? cleanupMacApps() : installMacApp(values);
+  if (values['cleanup-only'] && (values.source || values.identity || values['migrate-identity'])) throw new Error('--cleanup-only cannot be combined with --source or --identity.');
+  const report = values['cleanup-only'] ? cleanupMacApps() : installMacApp({ ...values, migrateIdentity: values['migrate-identity'] });
   process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
 }
 

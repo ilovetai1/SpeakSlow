@@ -59,6 +59,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG=$(gh release view --json tagName -q .tagName)
+          # Electron builds must never attach to a native v3 release.
+          if [[ "$TAG" == macos-3.* || "$TAG" == v3.* ]]; then
+            echo "Use npm run release:mac:v3 for the native macOS release."
+            exit 1
+          fi
           FILE=$(ls dist/*.dmg | head -1)
           NAME=$(basename "$FILE")
           echo "Uploading $NAME to release $TAG"

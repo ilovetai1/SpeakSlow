@@ -31,7 +31,7 @@ type options struct {
 }
 
 func (s *store) recognitionOptions() (options, error) {
-	o := options{language: "zh-TW", convertTraditional: true, profile: "accurate"}
+	o := options{language: "zh-TW", convertTraditional: true, profile: "dictation"}
 	for k, v := range map[string]any{"language": &o.language, "convert_transcription": &o.convertTraditional, "apple_response_profile": &o.profile} {
 		if err := s.setting(k, v); err != nil {
 			return o, err

@@ -190,3 +190,25 @@ test('only v3 can use the Go desktop identity when replacing v2', async t => {
   assert.equal(installMacApp(f).version, '3.0.0');
   assert.equal(installedPayload(f), 'go');
 });
+
+test('v3 update checks the installed code requirement before replacing an authorized app', { skip: process.platform !== 'darwin' }, async t => {
+  const f = fixture(t), { installMacApp } = await installer;
+  execFileSync("/usr/bin/git", ["init", "-q", f.root]);
+  for (const app of [f.destination, f.source]) {
+    const plist = path.join(app, 'Contents/Info.plist');
+    const info = JSON.parse(fs.readFileSync(plist, 'utf8'));
+    fs.writeFileSync(plist, JSON.stringify({ ...info, CFBundleIdentifier: 'com.speakslow.v3.candidate',
+      CFBundleShortVersionString: app === f.source ? '3.0.3' : '3.0.2' }));
+    fs.copyFileSync('/usr/bin/true', path.join(app, 'Contents/MacOS/SpeakSlow'));
+    execFileSync('/usr/bin/plutil', ['-convert', 'xml1', plist]);
+    execFileSync('/usr/bin/codesign', ['--force', '--sign', '-', app], { stdio: 'pipe' });
+  }
+  const options = { root: f.root, source: f.source, destination: f.destination };
+  const old = installedPayload(f);
+  assert.throws(() => installMacApp(options), /signing identity/);
+  assert.equal(installedPayload(f), old);
+  assert.ok(fs.existsSync(f.source));
+  assertNoStaging(f);
+  fs.cpSync(f.destination, f.source, { recursive: true });
+  assert.equal(installMacApp(options).version, '3.0.2');
+});

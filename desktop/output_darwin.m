@@ -77,13 +77,24 @@ void SSRetryComposerFocus(BOOL (^stillStarting)(void), id (^readFocus)(void),
   [NSRunLoop.mainRunLoop addTimer:timer forMode:NSRunLoopCommonModes];
 }
 
-// TextEdit can acknowledge the AXSelectedText setter even when no edit is
-// committed. Use the editor's normal Paste action once, with a field receipt.
+BOOL SSChatEditor(NSString *bundle) {
+  return [bundle isEqualToString:@"com.stablyai.orca"] ||
+         [bundle isEqualToString:@"com.tinyspeck.slackmacgap"];
+}
+
+BOOL SSElectronComposer(NSString *bundle) {
+  return [bundle isEqualToString:@"com.openai.codex"] || SSChatEditor(bundle);
+}
+
+// Rich editors may acknowledge AXSelectedText without committing the edit.
+// Prefer one normal Paste, then verify the receipt without repeating the write.
 BOOL SSPreferNativeEditorPaste(NSString *bundle, NSString *role,
                               BOOL keyboardAllowed) {
-  return keyboardAllowed && [role isEqualToString:@"AXTextArea"] &&
-         ([bundle isEqualToString:@"com.apple.TextEdit"] ||
-          [bundle isEqualToString:@"com.openai.codex"]);
+  if (!keyboardAllowed) return NO;
+  if ([role isEqualToString:@"AXTextField"])
+    return SSChatEditor(bundle);
+  return [role isEqualToString:@"AXTextArea"] &&
+         ([bundle isEqualToString:@"com.apple.TextEdit"] || SSElectronComposer(bundle));
 }
 
 NSRange SSInsertedRange(NSRange selection, NSString *text) {

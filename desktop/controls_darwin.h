@@ -1,6 +1,8 @@
 #import <AppKit/AppKit.h>
 
 // UI only. The desktop owns the recording, delivery and shortcut lifetimes.
+NSMenu *SSStatusMenu(id target);
+
 @interface SSControlsView : NSView
 @property(nonatomic, readonly) NSTextField *shortcutHint;
 @property(nonatomic, readonly) NSButton *pinButton;

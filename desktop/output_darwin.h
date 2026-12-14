@@ -16,6 +16,8 @@ void SSDeliverDictation(NSInteger (^settings)(void), SSOutputCheck target,
 // A missing Electron focus may recover while the accessibility tree starts.
 void SSRetryComposerFocus(BOOL (^stillStarting)(void), id (^readFocus)(void),
                           void (^captured)(id));
+BOOL SSChatEditor(NSString *bundle);
+BOOL SSElectronComposer(NSString *bundle);
 BOOL SSPreferNativeEditorPaste(NSString *bundle, NSString *role, BOOL keyboardAllowed);
 
 // AppKit/AX both express text ranges in UTF-16 code units.

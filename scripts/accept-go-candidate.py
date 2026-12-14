@@ -141,7 +141,7 @@ def main():
     report = dict(host=platform.mac_ver()[0], arch=platform.machine(), revision=revision,
         harness_revision=run(["git","rev-parse","HEAD"],text=True).strip(), suite=args.corpus,
         manager_sha256=hashlib.sha256((ROOT/"src/helpers/appleSpeechManager.js").read_bytes()).hexdigest(),
-        apple_profile="accurate", locale="zh-TW", legacy_converter_sha256=converter_digest,
+        candidate_apple_profile="dictation", legacy_apple_profile="accurate", locale="zh-TW", legacy_converter_sha256=converter_digest,
         legacy_file_policy_sha256=hashlib.sha256((ROOT/"src/helpers/speechEngineManager.js").read_bytes()).hexdigest(),
         legacy_text_utility_sha256=hashlib.sha256((ROOT/"src/helpers/textUtilityService.js").read_bytes()).hexdigest(),
         helper_sha256=hashlib.sha256(helper.read_bytes()).hexdigest(),
