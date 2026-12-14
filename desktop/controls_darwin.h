@@ -3,6 +3,9 @@
 // UI only. The desktop owns the recording, delivery and shortcut lifetimes.
 @interface SSControlsView : NSView
 @property(nonatomic, readonly) NSTextField *shortcutHint;
+@property(nonatomic, readonly) NSButton *pinButton;
+- (void)updateRecording:(BOOL)recording;
+- (void)showStats:(long long)uses characters:(long long)characters;
 @property(nonatomic, readonly) NSButton *cancelButton;
 @property(nonatomic, readonly) NSButton *fileResultsButton;
 - (instancetype)initWithTarget:(id)target;

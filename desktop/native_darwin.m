@@ -69,6 +69,19 @@ static void setOption(NSString *key, NSString *v) {
 }
 @end
 
+// A click on the wave must leave the original editor in front for delivery.
+@interface SSRecordPanel : NSPanel
+@end
+@implementation SSRecordPanel
+- (BOOL)canBecomeKeyWindow { return YES; }
+@end
+@interface SSPreferencesWindow : NSWindow
+@end
+@implementation SSPreferencesWindow
+- (BOOL)canBecomeKeyWindow { return YES; }
+- (BOOL)canBecomeMainWindow { return YES; }
+@end
+
 @interface Desktop
     : NSObject <NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate>
 @property NSStatusItem *item;
@@ -275,9 +288,9 @@ static NSArray<AVCaptureDevice *> *devices(void) {
   NSString *name =
       [SSGlobalShortcut nameForTrigger:self.recordingShortcut.activeTrigger];
   if (!name)
-    return @"可從選單開始／停止錄音，或在控制面板取消工作。";
+    return @"點擊麥克風開始錄音";
   return [NSString
-      stringWithFormat:@"在輸入欄按 %@ 錄音／定稿，Esc 取消。",
+      stringWithFormat:@"點擊麥克風或按 %@ 開始錄音",
                        name];
 }
 - (void)shortcutState:(NSString *)error {
@@ -471,16 +484,23 @@ static NSArray<AVCaptureDevice *> *devices(void) {
 - (void)showControls:(id)sender {
   if (!self.controls) {
     self.panel = [[SSControlsView alloc] initWithTarget:self];
-    self.controls = [[NSWindow alloc]
+    self.controls = [[SSRecordPanel alloc]
         initWithContentRect:self.panel.bounds
-                  styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable
+                  styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel | NSWindowStyleMaskMiniaturizable
                     backing:NSBackingStoreBuffered
                       defer:NO];
+    self.controls.opaque = NO;
+    self.controls.backgroundColor = NSColor.clearColor;
+    self.controls.hasShadow = YES;
+    self.controls.movableByWindowBackground = YES;
+    self.controls.hidesOnDeactivate = NO;
+    ((NSPanel *)self.controls).becomesKeyOnlyIfNeeded = YES;
     self.controls.title = @"SpeakSlow 3 · 語音輸入";
     self.controls.releasedWhenClosed = NO;
     self.controls.delegate = self;
     self.controls.contentView = self.panel;
     self.panel.cancelButton.hidden = !self.busy;
+    [self.panel updateRecording:self.busy && goActive(self.generation)];
     self.panel.fileResultsButton.hidden = self.busy || !goFileCount();
     [self.panel showStatus:self.state];
     self.panel.shortcutHint.stringValue = [self shortcutInstructions];
@@ -492,13 +512,46 @@ static NSArray<AVCaptureDevice *> *devices(void) {
   }
   [self applyWindowOptions];
   [self refreshResult];
-  [self.controls makeKeyAndOrderFront:nil];
-  [NSApp activate];
+  [self refreshUsage];
+  [self.controls orderFrontRegardless];
+}
+- (void)refreshUsage {
+  if (!self.panel) return;
+  __weak SSControlsView *panel = self.panel;
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0), ^{
+    long long count = 0, characters = 0;
+    if (!goUsageCounts(&count, &characters)) {
+      nativeNotice("無法讀取使用統計");
+      return;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+      [panel showStats:count characters:characters];
+    });
+  });
+}
+- (void)togglePin:(id)sender {
+  setOption(@"window_always_on_top",self.controls.level == NSFloatingWindowLevel ? @"false" : @"true");
+  [self applyWindowOptions];
+  [self refreshPreferences];
+}
+- (void)closePanel:(id)sender {
+  if ([self windowShouldClose:self.controls]) [self.controls close];
+}
+- (void)minimizePanel:(id)sender {
+  if ([option(@"minimize_to_tray") isEqual:@"true"]) [self.controls close];
+  else [self.controls miniaturize:nil];
+}
+- (void)closeSettings:(id)sender {
+  [self.settingsWindow close];
 }
 - (void)applyWindowOptions {
   if (!self.controls) return;
   self.controls.level = [option(@"window_always_on_top") isEqual:@"true"] ?
       NSFloatingWindowLevel : NSNormalWindowLevel;
+  BOOL pinned = self.controls.level == NSFloatingWindowLevel;
+  self.panel.pinButton.image = [NSImage imageWithSystemSymbolName:pinned ? @"pin.fill" : @"pin" accessibilityDescription:nil];
+  self.panel.pinButton.contentTintColor = pinned ? NSColor.systemBlueColor : NSColor.secondaryLabelColor;
+  self.panel.pinButton.toolTip = pinned ? @"取消置頂" : @"視窗置頂";
   self.controls.alphaValue = MAX(.3, MIN(1, option(@"window_opacity").doubleValue));
 }
 - (BOOL)windowShouldClose:(NSWindow *)window {
@@ -516,9 +569,13 @@ static NSArray<AVCaptureDevice *> *devices(void) {
 - (void)showSettings:(id)sender {
   if (!self.settingsWindow) {
     self.settings = [[SSSettingsView alloc] initWithTarget:self];
-    self.settingsWindow = [[NSWindow alloc] initWithContentRect:self.settings.bounds
-        styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
+    self.settingsWindow = [[SSPreferencesWindow alloc] initWithContentRect:self.settings.bounds
+        styleMask:NSWindowStyleMaskBorderless
         backing:NSBackingStoreBuffered defer:NO];
+    self.settingsWindow.opaque = NO;
+    self.settingsWindow.backgroundColor = NSColor.clearColor;
+    self.settingsWindow.hasShadow = YES;
+    self.settingsWindow.movableByWindowBackground = YES;
     self.settingsWindow.title = @"SpeakSlow 3 · 設定";
     self.settingsWindow.releasedWhenClosed = NO;
     self.settingsWindow.delegate = self;
@@ -1209,7 +1266,9 @@ void nativeStatus(char *s, int active) {
     refreshFileResults();
     [desk.history jobState:text active:active != 0];
     desk.panel.cancelButton.hidden = !active;
+    [desk.panel updateRecording:active && goActive(desk.generation)];
     [desk.panel showStatus:text];
+    if (!active && desk.panel) [desk refreshUsage];
     desk.settings.shortcutSwitch.enabled = !active && !desk.shortcutsLent;
     desk.settings.shortcutPicker.enabled = !active && !desk.shortcutsLent;
     desk.item.button.toolTip = text;

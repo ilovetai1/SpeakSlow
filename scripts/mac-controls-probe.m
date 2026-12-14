@@ -1,4 +1,4 @@
-// xcrun clang -fobjc-arc -framework AppKit scripts/mac-controls-probe.m \
+// xcrun clang -fobjc-arc -framework AppKit -framework CoreText scripts/mac-controls-probe.m \
 //     desktop/controls_darwin.m -o /tmp/controls-probe
 // Run with a writable directory to save optional, synthetic offscreen previews.
 #import "../desktop/controls_darwin.h"
@@ -30,21 +30,23 @@ static void exercise(NSString *appearance, NSString *directory) {
     SSControlsView *view = [[SSControlsView alloc] initWithTarget:NSApp];
     NSWindow *window = [[NSWindow alloc]
         initWithContentRect:view.bounds
-                  styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
+                  styleMask:NSWindowStyleMaskBorderless
                     backing:NSBackingStoreBuffered
                       defer:NO];
     window.releasedWhenClosed = NO;
     window.appearance = [NSAppearance appearanceNamed:appearance];
     window.title = @"SpeakSlow 3 · 語音輸入";
-    window.subtitle = @"示範";
+    window.opaque = NO;
+    window.backgroundColor = NSColor.clearColor;
     window.contentView = view;
     [view showStatus:@"就緒"];
     view.shortcutHint.stringValue =
-        @"在輸入欄按 Control + Option + 空白鍵 錄音／定稿，Esc 取消。";
+        @"點擊麥克風或按 右 Option 開始錄音";
+    [view showStats:18 characters:526];
     SSSettingsView *settings = [[SSSettingsView alloc] initWithTarget:NSApp];
     settings.shortcutSwitch.state = NSControlStateValueOn;
     settings.pasteSwitch.state = NSControlStateValueOn;
-    [settings.shortcutPicker addItemWithTitle:@"Control + Option + 空白鍵"];
+    [settings.shortcutPicker addItemWithTitle:@"右 Option"];
     [settings.micPicker addItemWithTitle:@"系統預設"];
     [settings showMicrophoneAccess:@"已允許" accessibility:YES];
     [view showResult:@"" provisional:NO];
@@ -68,13 +70,20 @@ static void exercise(NSString *appearance, NSString *directory) {
             ![actions containsObject:@"read:"] &&
             ![actions containsObject:@"outputChanged:"], @"minimal controls");
     require(settings.switches.count >= 8 && settings.mode.numberOfItems == 3, @"preferences");
-    require(actions.count == 6,
+    require(actions.count == 10,
             [NSString stringWithFormat:@"actions: %@", actions]);
     preview(view, directory,
             [appearance stringByAppendingString:@"-ready.png"]);
     NSString *text = @"下週三的討論改到下午三點。請把這次會議的重點整理成一頁，"
                      @"讓大家會前先看。";
+    view.cancelButton.hidden = NO;
+    [view updateRecording:YES];
+    [view showStatus:@"錄音中"];
+    require(view.shortcutHint.hidden, @"idle instructions during recording");
     [view showResult:text provisional:YES];
+    preview(view, directory, [appearance stringByAppendingString:@"-recording.png"]);
+    view.cancelButton.hidden = YES;
+    [view updateRecording:NO];
     NSScrollView *scroll = (NSScrollView *)view.subviews.lastObject;
     require([scroll isKindOfClass:NSScrollView.class] && !copyButton.enabled,
             @"preview");
@@ -83,10 +92,10 @@ static void exercise(NSString *appearance, NSString *directory) {
             @"text readback");
     [view showResult:text provisional:NO];
     require(copyButton.enabled && scroll == view.subviews.lastObject, @"reuse");
-    view.fileResultsButton.hidden = NO;
-    [view showStatus:@"音檔已存入歷史"];
-    settings.micNote.stringValue = @"指定裝置未連接，本次錄音將嘗試系統預設。";
-    [settings showMicrophoneAccess:@"待詢問" accessibility:NO];
+
+    [view showStatus:@"已輸入並存入歷史"];
+    settings.micNote.stringValue = @"使用系統預設麥克風";
+
     preview(view, directory,
             [appearance stringByAppendingString:@"-result.png"]);
     [view showResult:@"" provisional:NO];
@@ -96,7 +105,12 @@ static void exercise(NSString *appearance, NSString *directory) {
     NSTabView *tabs = (NSTabView *)settings.subviews.firstObject;
     require(tabs.numberOfTabViewItems == 5, @"settings navigation");
     for (NSTabViewItem *tab in tabs.tabViewItems) {
-      [tabs selectTabViewItem:tab];
+      NSButton *row = nil;
+      for (NSView *v in settings.subviews)
+        if ([v isKindOfClass:NSButton.class] && [[(NSButton *)v title] isEqual:tab.label]) row=(NSButton *)v;
+      require(row != nil, @"missing navigation item");
+      [row performClick:nil];
+      require(tabs.selectedTabViewItem == tab, @"navigation mismatch");
       [settings layoutSubtreeIfNeeded];
       for (NSView *v in tab.view.subviews) {
         require(NSContainsRect(tab.view.bounds,v.frame), @"settings clipped");

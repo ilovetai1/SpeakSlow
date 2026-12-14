@@ -2,7 +2,7 @@ package main
 
 /*
 #cgo CFLAGS: -fobjc-arc -mmacosx-version-min=27.0
-#cgo LDFLAGS: -framework Cocoa -framework Carbon -framework AVFoundation -framework CoreMedia -framework AudioToolbox -framework ApplicationServices
+#cgo LDFLAGS: -framework Cocoa -framework CoreText -framework Carbon -framework AVFoundation -framework CoreMedia -framework AudioToolbox -framework ApplicationServices
 #include <stdlib.h>
 #include <fcntl.h>
 static inline int historyFD(int fd) {return fcntl(fd,F_DUPFD_CLOEXEC,0);}
@@ -214,6 +214,16 @@ func goSessionText(size *C.size_t) *C.char {
 	defer ui.Unlock()
 	*size = C.size_t(len(ui.resultText))
 	return C.CString(ui.resultText)
+}
+
+//export goUsageCounts
+func goUsageCounts(uses, characters *C.longlong) C.int {
+	var count, chars int64
+	if err := ui.db.QueryRow("SELECT count(*),coalesce(sum(length(coalesce(processed_text,text,raw_text,''))),0) FROM transcriptions").Scan(&count, &chars); err != nil {
+		return 0
+	}
+	*uses, *characters = C.longlong(count), C.longlong(chars)
+	return 1
 }
 
 //export goSessionDisplay

@@ -12,9 +12,9 @@ Mac 版使用 Apple 原生語音辨識；Windows／Linux 保留 Sherpa（sherpa-
 
 </div>
 
-## SpeakSlow 3.0.1 for macOS
+## SpeakSlow 3.0.2 for macOS
 
-[下載正式版](https://github.com/ilovetai1/SpeakSlow/releases/tag/macos-3.0.1) · [系統需求、安裝與建置](docs/V3_GO_ACCEPTANCE.md)
+[下載正式版](https://github.com/ilovetai1/SpeakSlow/releases/tag/macos-3.0.2) · [系統需求、安裝與建置](docs/V3_GO_ACCEPTANCE.md)
 
 本次發行支援 macOS 27 以上的 Apple Silicon Mac，採用 Go、AppKit 和 Apple Speech。以下 2.x 文件保留供舊版參考。
 
