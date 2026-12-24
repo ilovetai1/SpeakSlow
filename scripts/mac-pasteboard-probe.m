@@ -3,6 +3,7 @@
 #import "../desktop/output_darwin.h"
 #import "../desktop/pasteboard_darwin.h"
 #import <unistd.h>
+#import <Carbon/Carbon.h>
 
 typedef NSString * (^Check)(void);
 typedef void (^Sent)(NSString *);
@@ -101,6 +102,37 @@ static void receive(NSPasteboard *p, NSString *expected) {
           "receiver rejected string");
   require([field.string isEqual:expected], "receiver read wrong paste");
 }
+static void readObservation(NSPasteboard *p) {
+  for (int mode = 0; mode < 3; mode++) {
+    seed(p);
+    NSArray *original = contents(p);
+    SSPasteboardDelivery *d = delivery(p);
+    __block NSTask *reader = nil;
+    __block int posts = 0, reads = 0, completions = 0;
+    [d sendText:first validate:valid() post:^NSString * {
+      posts++;
+      if (mode == 1) reader = child(@[@"--receive", p.name, @"1"]);
+      return nil;
+    } observeRead:^(BOOL read) {
+      reads++;
+      require(read == (mode == 1), "unexpected clipboard read observation");
+    } completion:^(NSString *issue) {
+      require(!issue && reads == 1, "observation did not precede completion");
+      completions++;
+    }];
+    require(posts == 1 && !completions && d.pending, "expected one pending paste");
+    if (mode == 2) {
+      clearBoard(p);
+      [p setString:second forType:NSPasteboardTypeString];
+    }
+    waitFor(^BOOL { return !d.pending; }, 3);
+    if (reader) joinChild(reader);
+    require(posts == 1 && completions == 1 && reads == 1, "replayed paste");
+    require(mode == 2 ? [[p stringForType:NSPasteboardTypeString] isEqual:second]
+                      : [contents(p) isEqual:original], "observation lost clipboard owner");
+  }
+}
+
 static void consecutive(NSPasteboard *p) {
   seed(p);
   NSArray *original = contents(p);
@@ -203,6 +235,9 @@ static void rejectionAndEmpty(NSPasteboard *p) {
         completion:^(NSString *e) {
           rejected = e != nil;
         }];
+    require(d.snapshotUnavailable == oversize.boolValue &&
+            [d.failureReason isEqual:(oversize.boolValue ? @"snapshot-limit" : @"concealed")],
+            "incorrect preflight classification");
     require(rejected && !d.pending && p.changeCount == count,
             "protected/oversized board changed");
   }
@@ -233,6 +268,8 @@ static void lostFocusAndOwnership(NSPasteboard *p) {
       completion:^(NSString *e) {
         failed = e != nil;
       }];
+  require(!d.snapshotUnavailable && [d.failureReason isEqual:@"target-before-post"],
+          "target loss must never trigger a second method");
   require(failed && checks == 3 && !d.pending && [contents(p) isEqual:original],
           "target-change rollback failed");
   checks = 0;
@@ -252,6 +289,8 @@ static void lostFocusAndOwnership(NSPasteboard *p) {
       completion:^(NSString *e) {
         failed = e != nil;
       }];
+  require(!d.snapshotUnavailable && [d.failureReason isEqual:@"owner-before-post"],
+          "ownership loss must never trigger a second method");
   require(failed && !d.pending &&
               [[p stringForType:NSPasteboardTypeString] isEqual:@"新的複本"],
           "new owner lost at dispatch");
@@ -531,56 +570,143 @@ static void receiptTrial(BOOL clipboard, BOOL enter, int confirmation,
   BOOL confirmed = confirmation > 0 && !lostFocus;
   require(writes == 1 && completions == 1 && (reported == nil) == confirmed &&
           returns == (enter && confirmed), "unverified delivery or repeated write");
-  require(reads == (lostFocus ? 2 : confirmation < 0 ? 1 : confirmation ?: 3),
+  require(reads == (lostFocus ? 2 : confirmation < 0 ? 1 : confirmation ?: (clipboard ? 4 : 3)),
           "unexpected receipt retry count");
 }
 
 static void outputPolicyTrials(NSPasteboard *board) {
 
-  require(SSPreferNativeEditorPaste(@"com.apple.TextEdit", @"AXTextArea", YES),
-          "TextEdit did not choose native Paste");
-  require(!SSPreferNativeEditorPaste(@"com.apple.TextEdit", @"AXTextArea", NO),
-          "TextEdit chose keyboard delivery without keyboard permission");
-  require(!SSPreferNativeEditorPaste(@"com.apple.TextEdit", @"AXSecureTextField", YES),
-          "secure field must not choose native Paste");
-  require(!SSPreferNativeEditorPaste(@"com.example.Other", @"AXTextArea", YES),
-          "unverified editor delivery strategy was changed");
+  __block int event = 0;
+  require(SSPostPaste(^(CGEventRef e) {
+    int keys[] = {kVK_Command, kVK_ANSI_V, kVK_ANSI_V, kVK_Command};
+    CGEventType types[] = {kCGEventFlagsChanged, kCGEventKeyDown, kCGEventKeyUp, kCGEventFlagsChanged};
+    require(event < 4 && CGEventGetType(e) == types[event] &&
+            CGEventGetIntegerValueField(e, kCGKeyboardEventKeycode) == keys[event] &&
+            CGEventGetFlags(e) == (event == 3 ? 0 : kCGEventFlagMaskCommand),
+            "incorrect Command-V sequence");
+    event++;
+  }) && event == 4, "must dispatch exactly one chord");
+  __block int polls = 0, done = 0;
+  SSWaitForModifiers(^BOOL{ return ++polls < 3; }, ^NSString *{ return nil; },
+                     ^(NSString *issue){ require(!issue, "release failed"); done++; });
+  SSWaitForModifiers(^BOOL{ return YES; }, ^NSString *{ return nil; },
+                     ^(NSString *issue){ require(issue != nil, "held modifier accepted"); done++; });
+  SSWaitForModifiers(^BOOL{ return NO; }, ^NSString *{ return @"focus changed"; },
+                     ^(NSString *issue){ require(issue != nil, "stale focus accepted"); done++; });
+  waitFor(^BOOL{ return done == 3; }, 2);
+  require(polls == 3, "modifier wait");
 
-  __block int reads = 0, captures = 0;
+  __block int reads = 0, captures = 0, cancelled = 0;
   __block BOOL current = YES;
   SSRetryComposerFocus(^BOOL { return YES; }, ^id {
     return ++reads == 2 ? @"composer" : nil;
-  }, ^(id field) { captures++; });
+  }, ^(id field) { require([field isEqual:@"composer"], "missing focus"); captures++; });
   SSRetryComposerFocus(^BOOL { return current; }, ^id {
     current = NO; // AX read yielded to another application.
     return @"other";
-  }, ^(id field) { require(NO, "accepted stale focus"); });
-  waitFor(^BOOL { return captures && !current; }, 1);
-  require(reads == 2 && captures == 1, "failed to acquire delayed focus");
+  }, ^(id field) { require(!field, "accepted stale focus"); cancelled++; });
+  waitFor(^BOOL { return captures && cancelled; }, 1);
+  require(reads == 2 && captures == 1 && cancelled == 1, "failed to acquire delayed focus");
 
-  for (NSString *app in @[@"com.stablyai.orca", @"com.tinyspeck.slackmacgap", @"com.openai.codex"]) {
-    require(SSElectronComposer(app), "missing Electron focus preparation");
-    require(SSPreferNativeEditorPaste(app, @"AXTextField", YES) ==
-            ![app isEqualToString:@"com.openai.codex"], "single-line editor route changed");
-    require(SSPreferNativeEditorPaste(app, @"AXTextArea", YES),
-            "Electron composer did not choose native Paste");
-    require(!SSPreferNativeEditorPaste(app, @"AXGroup", YES) &&
-            !SSPreferNativeEditorPaste(app, @"AXSecureTextField", YES) &&
-            !SSPreferNativeEditorPaste(app, @"AXTextArea", NO),
-            "Electron Paste requires a text editor and keyboard permission");
+  // A cold Electron tree can expose the editor after the first 500 ms.
+  NSTimeInterval start = NSProcessInfo.processInfo.systemUptime;
+  __block int late = 0, expired = 0;
+  SSRetryComposerFocus(^BOOL { return YES; }, ^id { return nil; },
+                       ^(id field) { require(!field, "unexpected focus"); expired++; });
+  SSRetryComposerFocus(^BOOL { return YES; }, ^id {
+    return NSProcessInfo.processInfo.systemUptime - start >= .60 ? @"editor" : nil;
+  }, ^(id field) { require([field isEqual:@"editor"], "late focus missing"); late++; });
+  waitFor(^BOOL { return expired == 1; }, 2);
+  require(late == 1, "cold Electron editor not captured exactly once");
+
+  // No root focus. Only a unique, explicitly focused text control qualifies.
+  NSMutableDictionary *tree = [@{
+    @"window": @[@"AXWindow", @NO, @[@"web"]],
+    @"web": @[@"AXWebArea", @NO, @[@"search", @"composer"]],
+    @"search": @[@"AXTextField", @NO, @[]],
+    @"composer": @[@"AXTextArea", @YES, @[]]
+  } mutableCopy];
+  BOOL unpublished = NO;
+  NSArray *(^readNode)(id) = ^NSArray *(id node) { return tree[node]; };
+  require([SSFocusedEditorInWindow(@"window", readNode, &unpublished) isEqual:@"composer"],
+          "missing root focus must recover the focused window editor");
+  tree[@"composer"] = @[@"AXComboBox", @YES, @[]];
+  require([SSFocusedEditorInWindow(@"window", readNode, &unpublished) isEqual:@"composer"],
+          "focused Spotify search was lost");
+  tree[@"search"] = @[@"AXTextField", @YES, @[]];
+  require(!SSFocusedEditorInWindow(@"window", readNode, &unpublished) && !unpublished, "ambiguous focus accepted");
+  tree[@"search"] = @[@"AXTextField", @NO, @[]];
+  tree[@"composer"] = @[@"AXTextArea", @NO, @[]];
+  require(!SSFocusedEditorInWindow(@"window", readNode, &unpublished) && unpublished, "unfocused editor accepted");
+  tree[@"composer"] = @[@"AXSecureTextField", @YES, @[]];
+  require(!SSFocusedEditorInWindow(@"window", readNode, &unpublished) && !unpublished, "secure role accepted");
+  tree[@"composer"] = @[@"AXSecureTextField", @NO, @[]];
+  require(!SSFocusedEditorInWindow(@"window", readNode, &unpublished) && !unpublished,
+          "secure role in an unpublished window");
+  tree[@"composer"] = @[@"AXButton", @YES, @[]];
+  require(!SSFocusedEditorInWindow(@"window", readNode, &unpublished) && !unpublished,
+          "focused button treated as unpublished");
+  tree[@"composer"] = @[@"AXWebArea", @YES, @[]];
+  require(!SSFocusedEditorInWindow(@"window", readNode, &unpublished) && unpublished,
+          "empty web container should permit window-only delivery");
+  tree[@"composer"] = @[@"AXTextArea", @YES, @[]];
+  [tree removeObjectForKey:@"search"];
+  require(!SSFocusedEditorInWindow(@"window", readNode, &unpublished) && !unpublished, "incomplete window accepted");
+
+  // A real Codex conversation exceeded the old 512-node limit.
+  NSMutableArray *items = [NSMutableArray array];
+  for (int i = 0; i < 687; i++) {
+    NSString *name = [NSString stringWithFormat:@"item-%d", i];
+    [items addObject:name];
+    tree[name] = @[@"AXGroup", @NO, @[]];
   }
-  require(!SSElectronComposer(@"company.thebrowser.Browser") && !SSElectronComposer(nil),
-          "unrelated app must not enable Electron accessibility");
-  require(!SSPreferNativeEditorPaste(@"company.thebrowser.Browser", @"AXTextArea", YES),
-          "Arc must keep the existing delivery route");
+  tree[@"window"] = @[@"AXWindow", @NO, items];
+  tree[items[650]] = @[@"AXTextArea", @YES, @[]];
+  require([SSFocusedEditorInWindow(@"window", readNode, &unpublished) isEqual:items[650]],
+          "long Codex window dropped its focused editor");
+  tree[items.lastObject] = @[@"AXTextArea", @YES, @[]];
+  require(!SSFocusedEditorInWindow(@"window", readNode, &unpublished) && !unpublished, "late ambiguity was ignored");
+  [tree removeObjectForKey:items.lastObject];
+  require(!SSFocusedEditorInWindow(@"window", readNode, &unpublished) && !unpublished, "truncated tree accepted");
+
+  for (NSString *app in @[@"com.google.antigravity", @"app.zen-browser.zen", @"com.stablyai.orca", @"com.tinyspeck.slackmacgap",
+                          @"com.openai.codex", @"company.thebrowser.Browser", @"com.spotify.client"]) {
+    require(SSWebEditorApp(app), "missing web editor focus preparation");
+  }
+  NSMutableArray *hints = [NSMutableArray array];
+  AXError (^request)(NSString *) = ^AXError(NSString *key) {
+    [hints addObject:key];
+    return [key isEqual:@"AXManualAccessibility"] ? kAXErrorAttributeUnsupported : kAXErrorNotImplemented;
+  };
+  SSRequestEditorTree(@"com.openai.codex", request);
+  require([hints isEqual:@[@"AXManualAccessibility", @"AXEnhancedUserInterface"]],
+          "unsupported Codex AX hint was not handled");
+  [hints removeAllObjects];
+  SSRequestEditorTree(@"app.zen-browser.zen", request);
+  require([hints isEqual:@[@"AXEnhancedUserInterface"]], "Gecko hint missing");
+  [hints removeAllObjects];
+  SSRequestEditorTree(@"com.google.antigravity", ^AXError(NSString *key) {
+    [hints addObject:key];
+    return kAXErrorSuccess;
+  });
+  SSRequestEditorTree(@"com.example.Other", request);
+  require([hints isEqual:@[@"AXManualAccessibility"]], "unexpected hint");
+  require(SSFocusContainer(@"AXWindow") && SSFocusContainer(@"AXWebArea") &&
+          !SSFocusContainer(@"AXButton") && !SSFocusContainer(@"AXSecureTextField"),
+          "only a container can be replaced by a focused descendant");
+  require(!SSWebEditorApp(nil) && !SSWebEditorApp(@"com.example.Other"), "unexpected AX hint");
+  require(SSTextEditorRole(@"AXTextField") && SSTextEditorRole(@"AXTextArea") &&
+          SSTextEditorRole(@"AXComboBox") && !SSTextEditorRole(@"AXGroup") &&
+          !SSTextEditorRole(@"AXSecureTextField") && !SSTextEditorRole(nil), "editor role guard");
 
   receiptTrial(NO, NO, 0, NO);
   receiptTrial(NO, YES, 0, NO);
   receiptTrial(NO, YES, 1, NO);
-  receiptTrial(YES, NO, 0, NO);
   receiptTrial(YES, YES, -1, NO);
+  receiptTrial(YES, NO, 4, NO);
   receiptTrial(YES, YES, 3, NO);
   receiptTrial(YES, YES, 3, YES);
+  receiptTrial(YES, NO, 0, NO);
   outputTrial(board, 0, OutputNormal, NO, NO, NO);
   outputTrial(board, SSOutputReturn, OutputNormal, NO, NO, NO);
   outputTrial(board, SSOutputPaste, OutputNormal, YES, NO, NO);
@@ -595,11 +721,27 @@ static void outputPolicyTrials(NSPasteboard *board) {
   outputTrial(board, both, OutputDisabledAfterInsert, YES, NO, NO);
   outputTrial(board, both, OutputPasteDisabledAfterInsert, YES, NO, NO);
   outputTrial(board, both, OutputReadFailed, YES, NO, YES);
+  // The edit stands when the receiver takes clipboard ownership. Only
+  // automatic Return requires the clipboard to remain ours after the edit.
+  outputTrial(board, SSOutputPaste, OutputClipboardChanged, YES, NO, NO);
   outputTrial(board, both, OutputClipboardChanged, YES, NO, YES);
   outputTrial(board, both, OutputUnconsumedPaste, NO, NO, YES);
   outputTrial(board, both, OutputMovedCaret, YES, NO, YES);
   outputTrial(board, both, OutputReturnFailed, YES, NO, YES);
   NSString *mixed = @"A🧋好";
+  NSRange absent = NSMakeRange(NSNotFound, 0);
+  NSString *zen = @"app.zen-browser.zen";
+  NSRange emptyBar = SSInsertedRange(SSComboSelection(absent, zen, @0), mixed);
+  require(SSFieldReceivedText(emptyBar, NSMakeRange(mixed.length, 0), mixed, mixed),
+          "empty Zen bar has one possible insertion point");
+  require(!SSFieldReceivedText(emptyBar, absent, mixed, mixed) &&
+          !SSFieldReceivedText(emptyBar, NSMakeRange(mixed.length * 2, 0), mixed, mixed),
+          "missing or doubled Zen caret accepted");
+  require(SSComboSelection(absent, zen, @7).location == NSNotFound &&
+          SSComboSelection(absent, zen, nil).location == NSNotFound &&
+          SSComboSelection(absent, @"com.example.Other", @0).location == NSNotFound &&
+          SSComboSelection(NSMakeRange(3, 1), zen, @0).location == 3,
+          "inferred selection outside a verified empty Zen bar");
   NSRange inserted = SSInsertedRange(NSMakeRange(3, 1), mixed);
   require(NSEqualRanges(inserted, NSMakeRange(3, 4)), "wrong UTF16 range");
   require(SSFieldReceivedText(inserted, NSMakeRange(7, 0), mixed, mixed),
@@ -639,6 +781,7 @@ int main(int argc, char **argv) {
     require(![explicitCopy copyResult:first], "explicit result copy failed");
     receive(p, first);
     outputPolicyTrials(p);
+    readObservation(p);
     consecutive(p);
     queuedAfterUserCopy(p);
     restoreFailure(p);
@@ -652,7 +795,7 @@ int main(int argc, char **argv) {
     joinChild(quit);
     require([contents(p) isEqual:original], "quit left clipboard modified");
     [p releaseGlobally];
-    puts("{\"output_policy_trials\":17,\"receipt_trials\":7,\"explicit_copy_and_empty_guard\":true,"
+    puts("{\"read_observation_trials\":3,\"output_policy_trials\":18,\"receipt_trials\":8,\"explicit_copy_and_empty_guard\":true,"
          "\"queued_user_copy_"
          "restored\":true,\"injected_restore_failure_"
          "reported\":true,\"board\":\"test-only named "

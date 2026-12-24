@@ -56,8 +56,15 @@ func TestCopyShortcutTransaction(t *testing.T) {
 			t.Fatalf("copy shortcut: %q enabled=%t error=%v", k, on, err)
 		}
 	}
-	check("CommandOrControl+Shift+C", true)
+	check("", false)
+	mustOK(t, s.saveRecordingShortcut("altRight", true))
+	check("", false)
+	mustOK(t, s.set("hotkey_enabled", map[string]bool{copyAction: true}))
+	check("", false)
 	mustOK(t, s.set("custom_hotkeys", map[string]any{"show-window": "F12", copyAction: "F9"}))
+	check("F9", true)
+	mustOK(t, s.set("hotkey_enabled", map[string]bool{recordingAction: true}))
+	check("F9", false)
 	mustOK(t, s.set("hotkey_enabled", map[string]bool{recordingAction: false, copyAction: false}))
 	check("F9", false)
 	mustOK(t, s.saveCopyShortcut("Alt+F12", true))

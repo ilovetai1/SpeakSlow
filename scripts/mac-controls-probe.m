@@ -70,7 +70,7 @@ static void exercise(NSString *appearance, NSString *directory) {
     [settings.micPicker addItemWithTitle:@"系統預設"];
     [settings showMicrophoneAccess:@"已允許" accessibility:YES];
     [view showResult:@"" provisional:NO];
-    NSButton *copyButton = nil;
+    NSButton *copyButton = nil, *pasteButton = nil;
     NSMutableSet *actions = [NSMutableSet set];
     for (NSView *element in view.subviews) {
       require(NSContainsRect(view.bounds, element.frame),
@@ -81,6 +81,7 @@ static void exercise(NSString *appearance, NSString *directory) {
         NSButton *control = (NSButton *)element;
         if ([control.title isEqual:@"複製結果"])
           copyButton = control;
+        if (control.action == NSSelectorFromString(@"pasteResult:")) pasteButton = control;
         require(control.action && control.target == NSApp, @"button not wired");
         [actions addObject:NSStringFromSelector(control.action)];
       }
@@ -90,7 +91,8 @@ static void exercise(NSString *appearance, NSString *directory) {
             ![actions containsObject:@"read:"] &&
             ![actions containsObject:@"outputChanged:"], @"minimal controls");
     require(settings.switches.count >= 8 && settings.mode.numberOfItems == 3, @"preferences");
-    require(actions.count == 10,
+    require(pasteButton && pasteButton.hidden && !pasteButton.enabled, @"empty paste");
+    require(actions.count == 11,
             [NSString stringWithFormat:@"actions: %@", actions]);
     preview(view, directory,
             [appearance stringByAppendingString:@"-ready.png"]);
@@ -105,13 +107,13 @@ static void exercise(NSString *appearance, NSString *directory) {
     view.cancelButton.hidden = YES;
     [view updateRecording:NO];
     NSScrollView *scroll = (NSScrollView *)view.subviews.lastObject;
-    require([scroll isKindOfClass:NSScrollView.class] && !copyButton.enabled,
+    require([scroll isKindOfClass:NSScrollView.class] && !copyButton.enabled && !pasteButton.enabled,
             @"preview");
     NSTextView *body = scroll.documentView;
     require([body.string isEqual:text] && !body.editable && body.selectable,
             @"text readback");
     [view showResult:text provisional:NO];
-    require(copyButton.enabled && scroll == view.subviews.lastObject, @"reuse");
+    require(pasteButton.enabled && !pasteButton.hidden && copyButton.enabled && scroll == view.subviews.lastObject, @"reuse");
 
     [view showStatus:@"已輸入並存入歷史"];
     settings.micNote.stringValue = @"使用系統預設麥克風";
@@ -119,7 +121,7 @@ static void exercise(NSString *appearance, NSString *directory) {
     preview(view, directory,
             [appearance stringByAppendingString:@"-result.png"]);
     [view showResult:@"" provisional:NO];
-    require(!scroll.superview && !copyButton.enabled, @"discard stale result");
+    require(!scroll.superview && !copyButton.enabled && !pasteButton.enabled, @"discard stale result");
     [window setContentSize:settings.bounds.size];
     window.contentView = settings;
     NSTabView *tabs = (NSTabView *)settings.subviews.firstObject;

@@ -1,4 +1,5 @@
 #import "output_darwin.h"
+#import <Carbon/Carbon.h>
 
 void SSDeliverDictation(NSInteger (^settings)(void), SSOutputCheck target,
                         void (^insert)(SSOutputCheck, SSOutputDone),
@@ -61,40 +62,132 @@ void SSDeliverDictation(NSInteger (^settings)(void), SSOutputCheck target,
 
 void SSRetryComposerFocus(BOOL (^stillStarting)(void), id (^readFocus)(void),
                           void (^captured)(id)) {
-  NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + .15;
+  NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 1.0;
   NSTimer *timer = [NSTimer timerWithTimeInterval:.03 repeats:YES block:^(NSTimer *t) {
     if (NSProcessInfo.processInfo.systemUptime > deadline || !stillStarting()) {
       [t invalidate];
+      captured(nil);
       return;
     }
     id field = readFocus();
     if (field) {
       [t invalidate];
-      if (stillStarting() && NSProcessInfo.processInfo.systemUptime <= deadline)
-        captured(field);
+      captured(stillStarting() && NSProcessInfo.processInfo.systemUptime <= deadline ? field : nil);
     }
   }];
   [NSRunLoop.mainRunLoop addTimer:timer forMode:NSRunLoopCommonModes];
 }
 
-BOOL SSChatEditor(NSString *bundle) {
-  return [bundle isEqualToString:@"com.stablyai.orca"] ||
-         [bundle isEqualToString:@"com.tinyspeck.slackmacgap"];
+id SSFocusedEditorInWindow(id window, NSArray *(^attributes)(id), BOOL *unpublished) {
+  if (unpublished) *unpublished = NO;
+  if (!window) return nil;
+  // Reject incomplete or ambiguous searches rather than guessing a target.
+  NSMutableOrderedSet *nodes = [NSMutableOrderedSet orderedSetWithObject:window];
+  id editor = nil;
+  BOOL secure = NO;
+  for (NSUInteger i = 0; i < nodes.count; i++) {
+    id node = nodes[i];
+    NSArray *values = attributes(node);
+    if (values.count != 3) return nil;
+    id role = values[0], focused = values[1], children = values[2];
+    if (![role isKindOfClass:NSString.class]) return nil;
+    if ([role isEqual:@"AXSecureTextField"]) secure = YES;
+    if ([focused isEqual:@YES] && !SSFocusContainer(role) && !SSTextEditorRole(role)) return nil;
+    if (SSTextEditorRole(role)) {
+      if ([focused isEqual:@YES]) {
+        if (editor) return nil;
+        editor = node;
+      }
+      // An unfocused combo box can contain a focused text field.
+      if (![role isEqual:@"AXComboBox"]) continue;
+    }
+    if ([children isKindOfClass:NSArray.class]) {
+      // A long conversation can exceed 512 nodes. Keep the caller's AX
+      // time budget and reject truncated searches, even after finding a match.
+      if ([children count] > 4096 || nodes.count + [children count] > 4096)
+        return nil;
+      [nodes addObjectsFromArray:children];
+    }
+  }
+  if (unpublished) *unpublished = !editor && !secure;
+  return editor;
 }
 
-BOOL SSElectronComposer(NSString *bundle) {
-  return [bundle isEqualToString:@"com.openai.codex"] || SSChatEditor(bundle);
+BOOL SSWebEditorApp(NSString *bundle) {
+  return [bundle isEqual:@"com.openai.codex"] || [bundle isEqual:@"com.stablyai.orca"] ||
+         [bundle isEqual:@"com.tinyspeck.slackmacgap"] || [bundle isEqual:@"com.spotify.client"] ||
+         [bundle isEqual:@"company.thebrowser.Browser"] || [bundle isEqual:@"com.google.antigravity"] ||
+         [bundle isEqual:@"app.zen-browser.zen"];
 }
 
-// Rich editors may acknowledge AXSelectedText without committing the edit.
-// Prefer one normal Paste, then verify the receipt without repeating the write.
-BOOL SSPreferNativeEditorPaste(NSString *bundle, NSString *role,
-                              BOOL keyboardAllowed) {
-  if (!keyboardAllowed) return NO;
-  if ([role isEqualToString:@"AXTextField"])
-    return SSChatEditor(bundle);
-  return [role isEqualToString:@"AXTextArea"] &&
-         ([bundle isEqualToString:@"com.apple.TextEdit"] || SSElectronComposer(bundle));
+void SSRequestEditorTree(NSString *bundle, AXError (^request)(NSString *attribute)) {
+  if (!SSWebEditorApp(bundle)) return;
+  // Gecko exposes only AXWindow until the enhanced-UI request. Codex
+  // and Spotify can reject the Electron hint. AX setter results alone
+  // never establish that the editor exists or received text.
+  if ([bundle isEqual:@"app.zen-browser.zen"]) {
+    request(@"AXEnhancedUserInterface");
+    return;
+  }
+  AXError result = request(@"AXManualAccessibility");
+  if (result == kAXErrorAttributeUnsupported || result == kAXErrorNotImplemented)
+    request(@"AXEnhancedUserInterface");
+}
+
+BOOL SSFocusContainer(NSString *role) {
+  return [role isEqual:@"AXWindow"] || [role isEqual:@"AXWebArea"] ||
+         [role isEqual:@"AXGroup"];
+}
+
+BOOL SSTextEditorRole(NSString *role) {
+  return [role isEqual:@"AXTextField"] || [role isEqual:@"AXTextArea"] ||
+         [role isEqual:@"AXComboBox"];
+}
+
+// Wait before taking clipboard ownership. A key that stays held cancels this
+// attempt. Never schedule another write after a paste has been dispatched.
+void SSWaitForModifiers(BOOL (^held)(void), SSOutputCheck validate, SSOutputDone done) {
+  if (!held()) {
+    done(validate());
+    return;
+  }
+  NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + .75;
+  NSTimer *timer = [NSTimer timerWithTimeInterval:.015 repeats:YES block:^(NSTimer *t) {
+    BOOL pressed = held();
+    if (pressed && NSProcessInfo.processInfo.systemUptime < deadline) return;
+    [t invalidate];
+    done(pressed ? @"請放開修飾鍵後重新貼上" : validate());
+  }];
+  [NSRunLoop.mainRunLoop addTimer:timer forMode:NSRunLoopCommonModes];
+}
+
+// Some receivers track flagsChanged separately from the V key's own flags.
+// Allocate the entire chord first so failure cannot leave Command pressed.
+BOOL SSPostPaste(void (^post)(CGEventRef event)) {
+  CGEventRef events[] = {
+    CGEventCreateKeyboardEvent(NULL, kVK_Command, true),
+    CGEventCreateKeyboardEvent(NULL, kVK_ANSI_V, true),
+    CGEventCreateKeyboardEvent(NULL, kVK_ANSI_V, false),
+    CGEventCreateKeyboardEvent(NULL, kVK_Command, false)
+  };
+  BOOL ready = events[0] && events[1] && events[2] && events[3];
+  for (int i = 0; i < 4; i++) {
+    if (ready) {
+      CGEventSetFlags(events[i], i == 3 ? 0 : kCGEventFlagMaskCommand);
+      post(events[i]);
+    }
+    if (events[i]) CFRelease(events[i]);
+  }
+  return ready;
+}
+
+// A proven empty Zen address bar has only one possible insertion point.
+// The receiver must still return the exact text range and final caret.
+NSRange SSComboSelection(NSRange selection, NSString *bundle, NSNumber *characterCount) {
+  if (selection.location == NSNotFound && [bundle isEqual:@"app.zen-browser.zen"] &&
+      [characterCount isEqual:@0])
+    return NSMakeRange(0, 0);
+  return selection;
 }
 
 NSRange SSInsertedRange(NSRange selection, NSString *text) {
@@ -111,7 +204,7 @@ BOOL SSFieldReceivedText(NSRange inserted, NSRange selection,
          [observed isEqualToString:expected];
 }
 
-// Poll the receipt, never the write. The two delayed checks allow asynchronous
+// Poll the receipt, never the write. The delayed checks allow asynchronous
 // editors time to consume Cmd+V inside the 750 ms clipboard ownership window.
 static void checkReceipt(SSReceiptCheck read, BOOL clipboard, BOOL wantsReturn,
                          SSOutputDone done, int attempt) {
@@ -121,7 +214,7 @@ static void checkReceipt(SSReceiptCheck read, BOOL clipboard, BOOL wantsReturn,
     done(issue);
     return;
   }
-  if (receipt == SSReceiptPending && attempt < 2) {
+  if (receipt == SSReceiptPending && attempt < (clipboard ? 3 : 2)) {
     NSTimer *timer = [NSTimer timerWithTimeInterval:attempt ? .22 : .10
                                            repeats:NO block:^(NSTimer *unused) {
       checkReceipt(read, clipboard, wantsReturn, done, attempt + 1);

@@ -15,6 +15,7 @@
 #import <AudioToolbox/AudioToolbox.h>
 #import <Carbon/Carbon.h>
 #import <Cocoa/Cocoa.h>
+#import <os/log.h>
 
 void nativeStatus(char *s, int active);
 void nativeNotice(char *s);
@@ -116,8 +117,14 @@ static void setOption(NSString *key, NSString *v) {
 @property long long verifiedInputGeneration;
 @property NSRunningApplication *target;
 @property id focus;
+@property NSString *focusFailure;
 @property NSUInteger activationCount;
+@property NSUInteger recordingActivation;
+@property id recordingWindow;
+@property BOOL recordingUnpublished;
+@property BOOL recordingSecure;
 @property BOOL busy;
+@property BOOL repasting;
 @property EventHotKeyRef escape;
 @property SSGlobalShortcut *recordingShortcut;
 @property SSGlobalShortcut *resultCopyShortcut;
@@ -130,52 +137,143 @@ static void setOption(NSString *key, NSString *v) {
 @property NSString *preferredTrigger;
 @end
 static Desktop *desk;
+static void insertText(long long gen, NSString *text, id manualField, id manualWindow, SSOutputDone complete);
 
-static id focusedElementForPID(AXUIElementRef scope, pid_t expected) {
-  if (!scope)
-    return nil;
+// Missing focus is a meaningful answer. A transport failure, invalid object
+// or foreign PID cannot authorize an otherwise unverified paste.
+static id elementForPID(AXUIElementRef scope, CFStringRef attribute, pid_t expected, BOOL *valid) {
+  if (valid) *valid = NO;
+  if (!scope) return nil;
   CFTypeRef raw = NULL;
-  AXError error = AXUIElementCopyAttributeValue(scope, kAXFocusedUIElementAttribute, &raw);
+  AXError error = AXUIElementCopyAttributeValue(scope, attribute, &raw);
   CFRelease(scope);
   id value = CFBridgingRelease(raw);
+  if (valid && (error == kAXErrorNoValue || error == kAXErrorAttributeUnsupported))
+    *valid = YES;
   pid_t owner = 0;
   if (error != kAXErrorSuccess || !value ||
       CFGetTypeID((__bridge CFTypeRef)value) != AXUIElementGetTypeID() ||
       AXUIElementGetPid((__bridge AXUIElementRef)value, &owner) != kAXErrorSuccess ||
       owner != expected)
     return nil;
+  if (valid) *valid = YES;
   return value;
 }
 
-static id focused(NSRunningApplication *app) {
+static id focusedWindow(pid_t pid) {
+  return elementForPID(AXUIElementCreateApplication(pid), kAXFocusedWindowAttribute, pid, NULL);
+}
+static BOOL safeTextField(AXUIElementRef field);
+
+static id windowEditor(pid_t pid, id original, BOOL *unpublished) {
+  id window = focusedWindow(pid);
+  if (!window) {
+    desk.focusFailure = @"未取得焦點視窗，已存入歷史";
+    return nil;
+  }
+  // Never read the document, title or selected text to locate the editor.
+  NSArray *keys = @[@"AXRole", @"AXFocused", @"AXChildren", @"AXSubrole", @"AXProtectedContent"];
+  NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + .12;
+  id candidate = original ?: SSFocusedEditorInWindow(window, ^NSArray *(id node) {
+    NSTimeInterval remaining = deadline - NSProcessInfo.processInfo.systemUptime;
+    AXUIElementRef element = (__bridge AXUIElementRef)node;
+    pid_t owner = 0;
+    if (remaining <= 0 || CFGetTypeID(element) != AXUIElementGetTypeID() ||
+        AXUIElementGetPid(element, &owner) != kAXErrorSuccess || owner != pid)
+      return nil;
+    AXUIElementSetMessagingTimeout(element, remaining);
+    CFArrayRef result = NULL;
+    AXError error = AXUIElementCopyMultipleAttributeValues(
+        element, (__bridge CFArrayRef)keys, 0, &result);
+    AXUIElementSetMessagingTimeout(element, 0);
+    NSArray *values = CFBridgingRelease(result);
+    if (error != kAXErrorSuccess || values.count != keys.count ||
+        NSProcessInfo.processInfo.systemUptime >= deadline) return nil;
+    for (id value in values) {
+      if (CFGetTypeID((__bridge CFTypeRef)value) != AXValueGetTypeID()) continue;
+      AXError e;
+      if (!AXValueGetValue((__bridge AXValueRef)value, kAXValueAXErrorType, &e) ||
+          (e != kAXErrorAttributeUnsupported && e != kAXErrorNoValue)) return nil;
+    }
+    // A hidden focus with an exposed password subrole cannot authorize a
+    // window-only paste. Do not inspect AXValue or any of the document.
+    if ([values[3] isEqual:@"AXSecureTextField"] || [values[4] isEqual:@YES])
+      return @[@"AXSecureTextField", values[1], values[2]];
+    return @[values[0], values[1], values[2]];
+  }, unpublished);
+  if (!candidate) {
+    if (unpublished && *unpublished && ![window isEqual:focusedWindow(pid)]) *unpublished = NO;
+    desk.focusFailure = NSProcessInfo.processInfo.systemUptime >= deadline
+        ? @"視窗焦點讀取逾時，已存入歷史"
+        : @"視窗未確認唯一文字焦點，已存入歷史";
+    return nil;
+  }
+  desk.focusFailure = @"欄位未通過焦點核對，已存入歷史";
+  AXUIElementRef field = (__bridge AXUIElementRef)candidate;
+  if (!safeTextField(field) ||
+      ![window isEqual:elementForPID((AXUIElementRef)CFRetain(field), kAXWindowAttribute, pid, NULL)] ||
+      ![window isEqual:focusedWindow(pid)]) return nil;
+  CFTypeRef raw = NULL;
+  AXError error = AXUIElementCopyAttributeValue(field, kAXFocusedAttribute, &raw);
+  id active = CFBridgingRelease(raw);
+  return error == kAXErrorSuccess && [active isEqual:@YES] ? candidate : nil;
+}
+
+static NSString *editorRole(id element) {
+  if (!element) return nil;
+  CFTypeRef raw = NULL;
+  AXError err = AXUIElementCopyAttributeValue((__bridge AXUIElementRef)element, kAXRoleAttribute, &raw);
+  id role = CFBridgingRelease(raw);
+  return err == kAXErrorSuccess && [role isKindOfClass:NSString.class] ? role : nil;
+}
+
+static id focused(NSRunningApplication *app, id original, BOOL *unpublished) {
+  if (unpublished) *unpublished = NO;
   if (!app || app.terminated || !AXIsProcessTrusted())
     return nil;
   pid_t pid = app.processIdentifier;
   NSWorkspace *workspace = NSWorkspace.sharedWorkspace;
   if (pid <= 0 || workspace.frontmostApplication.processIdentifier != pid)
     return nil;
-  id element = focusedElementForPID(AXUIElementCreateApplication(pid), pid);
-  // Some apps don't publish focus on their application root. Accept system
-  // focus only if it belongs to the same, still foreground process.
+  BOOL validApp = NO, validSystem = NO;
+  id element = elementForPID(AXUIElementCreateApplication(pid), kAXFocusedUIElementAttribute,
+                             pid, &validApp);
+  // A container can represent an editor that has not been published yet.
+  // Keep specific controls, including buttons, for explicit rejection.
+  if (SSFocusContainer(editorRole(element)) && safeTextField((__bridge AXUIElementRef)element))
+    element = nil;
+  if (!element && workspace.frontmostApplication.processIdentifier == pid) {
+    element = elementForPID(AXUIElementCreateSystemWide(), kAXFocusedUIElementAttribute,
+                            pid, &validSystem);
+    if (SSFocusContainer(editorRole(element)) && safeTextField((__bridge AXUIElementRef)element))
+      element = nil;
+  }
+  BOOL empty = NO;
   if (!element && workspace.frontmostApplication.processIdentifier == pid)
-    element = focusedElementForPID(AXUIElementCreateSystemWide(), pid);
-  return workspace.frontmostApplication.processIdentifier == pid ? element : nil;
+    element = windowEditor(pid, original, &empty);
+  if (workspace.frontmostApplication.processIdentifier != pid) return nil;
+  if (unpublished) *unpublished = validApp && validSystem && empty;
+  return element;
 }
 // Electron may not publish its web editor until assistive technology
 // requests the accessibility tree. Start that work before the hotkey.
-static void prepareComposer(NSRunningApplication *app) {
-  if (!SSElectronComposer(app.bundleIdentifier) ||
+static void prepareComposer(NSRunningApplication *app, BOOL manual) {
+  if (!SSWebEditorApp(app.bundleIdentifier) ||
       app.terminated || !AXIsProcessTrusted() ||
       NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != app.processIdentifier)
     return;
   NSInteger flags = goOutputFlags();
-  if (flags < 0 || !(flags & SSOutputPaste))
+  if (flags < 0 || (!manual && !(flags & SSOutputPaste)))
     return;
   AXUIElementRef root = AXUIElementCreateApplication(app.processIdentifier);
   if (!root)
     return;
-  // This is a hint only. The actual focused element is still required.
-  AXUIElementSetAttributeValue(root, CFSTR("AXManualAccessibility"), kCFBooleanTrue);
+  SSRequestEditorTree(app.bundleIdentifier, ^AXError(NSString *attribute) {
+    AXError error = AXUIElementSetAttributeValue(root, (__bridge CFStringRef)attribute, kCFBooleanTrue);
+    os_log_debug(OS_LOG_DEFAULT, "SpeakSlow editor app=%{public}@ request=%{public}@ status=%d",
+                 app.bundleIdentifier, attribute, error);
+    return error;
+  });
   CFRelease(root);
 }
 
@@ -277,13 +375,23 @@ static NSArray<AVCaptureDevice *> *devices(void) {
       addObserver:self selector:@selector(frontChanged:)
              name:NSWorkspaceDidActivateApplicationNotification object:nil];
   NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
-  if (SSChatEditor(front.bundleIdentifier)) prepareComposer(front);
+  prepareComposer(front, NO);
   if ([option(@"show_controls_on_launch") isEqual:@"true"])
     [self showControls:nil];
 }
 - (void)frontChanged:(NSNotification *)note {
   self.activationCount++;
-  prepareComposer(note.userInfo[NSWorkspaceApplicationKey]);
+  NSRunningApplication *app = note.userInfo[NSWorkspaceApplicationKey];
+  prepareComposer(app, NO);
+  if (SSWebEditorApp(app.bundleIdentifier)) {
+    // A newly launched Electron process can activate before its web view exists.
+    NSUInteger activation = self.activationCount;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 350 * NSEC_PER_MSEC),
+                   dispatch_get_main_queue(), ^{
+      if (self.activationCount == activation && !self.busy)
+        prepareComposer(app, NO);
+    });
+  }
 }
 - (NSString *)shortcutInstructions {
   if (self.shortcutsLent)
@@ -400,7 +508,7 @@ static NSArray<AVCaptureDevice *> *devices(void) {
   NSAlert *alert = [NSAlert new];
   alert.messageText = @"複製本次結果的快捷鍵";
   alert.informativeText =
-      self.resultCopyIssue ?: @"例如 CommandOrControl+Shift+C 或 F9。";
+      self.resultCopyIssue ?: @"預設關閉。可指定 F9 等未使用的按鍵。⌘C 和 ⇧⌘C 保留給前景應用程式。";
   [alert addButtonWithTitle:@"儲存"];
   [alert addButtonWithTitle:@"取消"];
   NSButton *enabled = [NSButton checkboxWithTitle:@"啟用全域複製快捷鍵"
@@ -462,6 +570,57 @@ static NSArray<AVCaptureDevice *> *devices(void) {
                         ?: @"";
   free(bytes);
   [self.panel showResult:value provisional:provisional != 0];
+}
+- (void)pasteResult:(id)sender {
+  if (self.busy || self.repasting || self.pasteDelivery.pending || !goCanOpenProfile()) {
+    nativeNotice("請等目前工作完成後再貼上");
+    return;
+  }
+  NSString *text = [self sessionText];
+  if (!text.length) {
+    nativeNotice("目前沒有可貼上的辨識結果");
+    return;
+  }
+  SSStopCorrection();
+  self.repasting = YES;
+  NSRunningApplication *app = NSWorkspace.sharedWorkspace.frontmostApplication;
+  NSUInteger activation = self.activationCount;
+  pid_t pid = app.processIdentifier;
+  id window = focusedWindow(pid);
+  BOOL secure = IsSecureEventInputEnabled();
+  prepareComposer(app, YES);
+  SSOutputDone done = ^(NSString *issue) {
+    self.repasting = NO;
+    nativeNotice((char *)(issue ?: @"已重新貼上本次結果").UTF8String);
+  };
+  BOOL (^current)(void) = ^BOOL {
+    return !self.terminating && goCanOpenProfile() && self.activationCount == activation &&
+           !app.terminated && NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier == pid &&
+           (!window || [window isEqual:focusedWindow(pid)]);
+  };
+  __block BOOL unpublished = window != nil;
+  id (^probe)(void) = ^id {
+    BOOL empty = NO;
+    id field = focused(app, nil, &empty);
+    unpublished = unpublished && empty && !IsSecureEventInputEnabled();
+    return field;
+  };
+  void (^deliver)(id) = ^(id field) {
+    if (secure) {
+      done(@"安全輸入已啟用，已略過貼上");
+      return;
+    }
+    if ((!field && !(unpublished && window)) || !current()) {
+      done(@"請先選取要貼上的欄位");
+      return;
+    }
+    insertText(0, text, field, window, done);
+  };
+  id field = probe();
+  if (!field && window && SSWebEditorApp(app.bundleIdentifier))
+    SSRetryComposerFocus(current, probe, deliver);
+  else
+    deliver(field);
 }
 - (void)copyResult:(id)sender {
   NSString *issue = [self.pasteDelivery copyResult:[self sessionText]];
@@ -979,6 +1138,10 @@ static NSArray<AVCaptureDevice *> *devices(void) {
   [app replyToOpenOrPrint:NSApplicationDelegateReplySuccess];
 }
 - (void)toggle:(id)sender {
+  if (self.repasting) {
+    nativeNotice("正在貼上，請稍後錄音");
+    return;
+  }
   if (self.shortcutsLent) {
     nativeNotice("請在新開啟的候選開始錄音");
     return;
@@ -991,17 +1154,40 @@ static NSArray<AVCaptureDevice *> *devices(void) {
     SSStopCorrection();
     self.generation = gen;
     self.target = front;
-    self.focus = focused(front);
-    if (!self.focus && SSElectronComposer(front.bundleIdentifier)) {
-      prepareComposer(front);
-      // Only retry during startup, never acquire a new target at delivery.
-      NSUInteger activation = self.activationCount;
+    self.focusFailure = nil;
+    self.recordingSecure = IsSecureEventInputEnabled();
+    // Electron may have discarded its accessibility tree while remaining
+    // foreground. Request it before the first focus read, even after idle.
+    NSUInteger activation = self.activationCount;
+    prepareComposer(front, NO);
+    self.recordingActivation = activation;
+    self.recordingWindow = focusedWindow(front.processIdentifier);
+    BOOL unpublished = NO;
+    self.focus = focused(front, nil, &unpublished);
+    self.recordingUnpublished = unpublished && self.recordingWindow != nil &&
+                                [self.recordingWindow isEqual:focusedWindow(front.processIdentifier)];
+    if (!self.focus && SSWebEditorApp(front.bundleIdentifier)) {
+      // Never resolve a late editor in a different window or after stop.
+      pid_t pid = front.processIdentifier;
+      id window = self.recordingWindow;
+      NSTimeInterval start = NSProcessInfo.processInfo.systemUptime;
       SSRetryComposerFocus(^BOOL {
         return self.generation == gen && self.target == front && !self.focus &&
-               self.activationCount == activation &&
+               self.activationCount == activation && goActive(gen) &&
                NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier ==
                    front.processIdentifier;
-      }, ^id { return focused(front); }, ^(id field) { self.focus = field; });
+      }, ^id {
+        BOOL empty = NO;
+        id field = focused(front, nil, &empty);
+        if (self.generation != gen) return nil;
+        if (IsSecureEventInputEnabled()) self.recordingSecure = YES;
+        if (!empty || ![window isEqual:focusedWindow(pid)]) self.recordingUnpublished = NO;
+        if (!field) return nil;
+        // Without an initial window identity retain the original short limit.
+        if (!window)
+          return NSProcessInfo.processInfo.systemUptime - start <= .15 ? field : nil;
+        return [window isEqual:focusedWindow(pid)] ? field : nil;
+      }, ^(id field) { if (field) self.focus = field; });
     }
   }
 }
@@ -1261,16 +1447,9 @@ void nativeStatus(char *s, int active) {
     }
   });
 }
-static BOOL targetIsCurrent(void) {
-  id now = focused(desk.target);
-  return desk.focus && now &&
-         CFEqual((__bridge CFTypeRef)desk.focus, (__bridge CFTypeRef)now) &&
-         desk.target.processIdentifier ==
-             NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
-}
-static BOOL readableChatField(AXUIElementRef field) {
+static BOOL safeTextField(AXUIElementRef field) {
   // Password fields may expose AXTextField with a secure subrole.
-  for (NSString *key in @[@"AXSubrole", @"AXProtectedContent"]) {
+  for (NSString *key in @[@"AXSubrole", @"AXProtectedContent", @"AXEnabled", @"AXEditable", @"AXReadOnly"]) {
     CFTypeRef raw = NULL;
     AXError error = AXUIElementCopyAttributeValue(field, (__bridge CFStringRef)key, &raw);
     id value = CFBridgingRelease(raw);
@@ -1278,7 +1457,10 @@ static BOOL readableChatField(AXUIElementRef field) {
     if (error != kAXErrorSuccess) return NO;
     if ([key isEqualToString:@"AXSubrole"]) {
       if (![value isKindOfClass:NSString.class] || [value isEqual:@"AXSecureTextField"]) return NO;
-    } else if (![value isKindOfClass:NSNumber.class] || [value boolValue]) return NO;
+    } else {
+      BOOL positive = [key isEqual:@"AXEnabled"] || [key isEqual:@"AXEditable"];
+      if (![value isKindOfClass:NSNumber.class] || [value boolValue] != positive) return NO;
+    }
   }
   return YES;
 }
@@ -1300,19 +1482,49 @@ static NSRange selectionOf(AXUIElementRef field) {
   return valid ? NSMakeRange(range.location, range.length)
                : NSMakeRange(NSNotFound, 0);
 }
+static NSNumber *editorCharacterCount(AXUIElementRef field) {
+  CFTypeRef raw = NULL;
+  AXError error = AXUIElementCopyAttributeValue(field, kAXNumberOfCharactersAttribute, &raw);
+  id count = CFBridgingRelease(raw);
+  if (error != kAXErrorSuccess || ![count isKindOfClass:NSNumber.class] ||
+      CFGetTypeID((__bridge CFTypeRef)count) != CFNumberGetTypeID() || [count integerValue] < 0)
+    return nil;
+  return count;
+}
+
+// Zen may omit AXSelectedTextRange on an empty bar or a selected URL.
+// Require a focused writable text editor, not just an expandable combo box.
+static BOOL editableCombo(AXUIElementRef field, NSString *bundle, NSRange *selection) {
+  if (selection->location != NSNotFound) return YES;
+  if (![bundle isEqual:@"app.zen-browser.zen"]) return NO;
+  Boolean writable = false;
+  if (AXUIElementIsAttributeSettable(field, kAXValueAttribute, &writable) != kAXErrorSuccess ||
+      !writable) return NO;
+  CFTypeRef raw = NULL;
+  AXError error = AXUIElementCopyAttributeValue(field, kAXFocusedAttribute, &raw);
+  id active = CFBridgingRelease(raw);
+  if (error != kAXErrorSuccess || ![active isEqual:@YES]) return NO;
+  NSNumber *count = editorCharacterCount(field);
+  *selection = SSComboSelection(*selection, bundle, count);
+  return count != nil;
+}
+
 // AX setters can acknowledge an edit that the receiver vetoed. Do not read
 // any document text unless the original field's caret first moved to exactly
 // the end of the expected insertion. AX calls can yield to the other app.
 static SSReceipt fieldReceipt(AXUIElementRef field, NSRange range,
                               NSString *expected, SSOutputCheck target,
-                              NSString **issue) {
+                              BOOL awaitingFirstCaret, NSString **issue) {
   *issue = target();
   if (*issue || range.location == NSNotFound)
     return SSReceiptUnknown;
   NSRange caret = selectionOf(field);
   *issue = target();
-  if (*issue || caret.location == NSNotFound)
-    return SSReceiptUnknown;
+  if (*issue) return SSReceiptUnknown;
+  // An empty Zen bar can publish its first caret after Command-V. Poll
+  // only the receipt within the existing time budget, never the write.
+  if (caret.location == NSNotFound)
+    return awaitingFirstCaret ? SSReceiptPending : SSReceiptUnknown;
   if (!NSEqualRanges(caret, NSMakeRange(NSMaxRange(range), 0)))
     return SSReceiptPending;
   CFRange requested = CFRangeMake(range.location, range.length);
@@ -1354,152 +1566,209 @@ static BOOL postKey(pid_t pid, CGKeyCode key, CGEventFlags flags) {
   return YES;
 }
 
-static void insertText(long long gen, NSString *text,
-                       void (^complete)(NSString *)) {
+static BOOL modifiersHeld(void) {
+  CGEventFlags mask = kCGEventFlagMaskShift | kCGEventFlagMaskControl |
+                      kCGEventFlagMaskAlternate | kCGEventFlagMaskCommand;
+  return (CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState) & mask) != 0;
+}
+
+// Generation zero is an explicit panel action on the current session result.
+// It never participates in recording, correction learning, or auto-Return.
+static void insertText(long long gen, NSString *text, id manualField, id manualWindow, SSOutputDone complete) {
   if (!text.length) {
     complete(@"沒有可輸入的文字");
     return;
   }
-  pid_t pid = desk.target.processIdentifier;
+  BOOL manual = gen == 0;
+  NSRunningApplication *app = manual ? NSWorkspace.sharedWorkspace.frontmostApplication : desk.target;
+  id original = manual ? manualField : desk.focus;
+  pid_t pid = app.processIdentifier;
+  NSUInteger activation = manual ? desk.activationCount : desk.recordingActivation;
+  id window = manual ? manualWindow : desk.recordingWindow;
+  // A known editor never downgrades to window-only delivery after losing focus.
+  BOOL windowOnly = !original && window && (manual || desk.recordingUnpublished);
+  __block BOOL clipboardRead = NO, direct = NO;
+  __block NSString *boardReason = @"none";
+  __block NSString *stage = @"focus", *role = @"unknown";
+  __block BOOL posted = NO;
+  SSOutputDone finish = ^(NSString *issue) {
+    // Fixed metadata only. Never log transcript, field values, window titles or errors.
+    os_log(OS_LOG_DEFAULT, "SpeakSlow delivery app=%{public}@ role=%{public}@ method=%{public}@ manual=%d stage=%{public}@ posted=%d confirmed=%d windowOnly=%d read=%d board=%{public}@",
+           app.bundleIdentifier ?: @"unknown", role, direct ? @"ax-selection" : @"cmd-v",
+           manual, stage, posted, !issue && (posted || direct), windowOnly,
+           windowOnly && posted ? (int)clipboardRead : -1, boardReason);
+    complete(issue);
+  };
   SSOutputCheck target = ^NSString * {
-    if (!goDelivery(gen))
+    if (desk.terminating || (manual ? !goCanOpenProfile() : !goDelivery(gen)))
       return @"已取消輸入";
     if (!AXIsProcessTrusted())
       return @"歷史已保存，請授權輔助使用以輸入文字";
-    if (!desk.target || !desk.focus)
-      return @"未取得開始錄音時的輸入欄位，文字已保存在歷史";
-    if (!targetIsCurrent() || desk.target.processIdentifier != pid)
+    if ((!manual && desk.recordingSecure) || IsSecureEventInputEnabled())
+      return @"安全輸入已啟用，已略過貼上";
+    if (!app || app.terminated || pid <= 0 || (!original && !windowOnly) || pid == getpid())
+      return manual ? @"請先選取要貼上的欄位" :
+          (desk.focusFailure ?: @"未取得開始錄音時的輸入欄位，文字已保存在歷史");
+    if (window && ![window isEqual:focusedWindow(pid)])
+      return @"焦點視窗已變更，文字已保存在歷史";
+    BOOL unpublished = NO;
+    id now = focused(app, original, &unpublished);
+    BOOL same = windowOnly ? (unpublished && !now && [window isEqual:focusedWindow(pid)])
+                           : (now && [original isEqual:now]);
+    if (!same || IsSecureEventInputEnabled() || desk.activationCount != activation ||
+        NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != pid)
       return @"無法確認仍是原輸入欄位，文字已保存在歷史";
     return nil;
   };
-  __block BOOL usedClipboard = NO;
   __block NSRange insertedRange = NSMakeRange(NSNotFound, 0);
+  __block BOOL awaitingFirstCaret = NO;
+  AXUIElementRef field = (__bridge AXUIElementRef)original;
   SSDeliverDictation(
       ^NSInteger {
-        return goOutputFlags();
+        NSInteger flags = manual ? SSOutputPaste : goOutputFlags();
+        return (windowOnly || direct) && flags >= 0 ? flags & ~SSOutputReturn : flags;
       },
       target,
       ^(SSOutputCheck validate, SSOutputDone inserted) {
-        SSOutputDone verify = ^(NSString *error) {
-          SSOutputDone finish = ^(NSString *issue) {
-            if (issue) {
-              SSStopCorrectionForGeneration(gen);
-            } else {
-              desk.verifiedInputGeneration = gen;
-              SSConfirmCorrection(gen, NO);
-            }
-            inserted(issue);
-          };
+        stage = @"editor";
+        if (windowOnly) {
+          role = @"unpublished";
+        } else {
+          NSString *currentRole = editorRole(original);
+          if (!SSTextEditorRole(currentRole)) {
+            role = SSFocusContainer(currentRole) ? @"container" : @"unsupported";
+            inserted(@"未確認文字輸入欄位，文字已保存在歷史");
+            return;
+          }
+          role = currentRole;
+          NSRange initial = [role isEqual:@"AXComboBox"] ? selectionOf(field) : NSMakeRange(NSNotFound, 0);
+          if (!safeTextField(field) ||
+              ([role isEqual:@"AXComboBox"] && !editableCombo(field, app.bundleIdentifier, &initial))) {
+            inserted(@"無法確認欄位可安全輸入，文字已保存在歷史");
+            return;
+          }
+        }
+        if (!CGPreflightPostEventAccess()) {
+          inserted(@"系統未允許模擬鍵盤輸入，文字已保存在歷史");
+          return;
+        }
+        stage = @"modifiers";
+        SSWaitForModifiers(^BOOL { return modifiersHeld(); }, validate, ^(NSString *error) {
           if (error) {
-            finish(error);
+            inserted(error);
             return;
           }
-          id original = desk.focus;
-          SSOutputCheck current = ^NSString * {
+          stage = @"clipboard";
+          void (^observe)(BOOL) = nil;
+          if (windowOnly) observe = ^(BOOL read) { clipboardRead = read; };
+          [desk.pasteDelivery sendText:text validate:validate post:^NSString * {
+            stage = @"dispatch";
+            if (!windowOnly) {
+              NSRange selection = selectionOf(field);
+              BOOL missing = selection.location == NSNotFound;
+              NSInteger flags = goOutputFlags();
+              if (!manual && flags >= 0 && !(flags & SSOutputReturn))
+                SSPrepareCorrection(gen, app, original, text);
+              if (!safeTextField(field) || ![role isEqual:editorRole(original)] ||
+                  ([role isEqual:@"AXComboBox"] && !editableCombo(field, app.bundleIdentifier, &selection)))
+                return @"欄位狀態已變更，請檢查後重新貼上";
+              awaitingFirstCaret = missing && selection.location == 0;
+              insertedRange = SSInsertedRange(selection, text);
+            }
             NSString *issue = validate();
-            if (!issue && usedClipboard && !desk.pasteDelivery.ownsStagedText)
-              return @"剪貼簿已變更，請檢查原欄位 · 已存入歷史";
-            return issue;
-          };
-          NSInteger flags = goOutputFlags();
-          SSAwaitReceipt(^SSReceipt(NSString **issue) {
-            return fieldReceipt((__bridge AXUIElementRef)original, insertedRange,
-                                text, current, issue);
-          }, usedClipboard, flags >= 0 && (flags & SSOutputReturn), finish);
-        };
-        AXUIElementRef element = (__bridge AXUIElementRef)desk.focus;
-        Boolean settable = false;
-        AXError probe = AXUIElementIsAttributeSettable(
-            element, kAXSelectedTextAttribute, &settable);
-        NSString *bundle = desk.target.bundleIdentifier;
-        if (SSChatEditor(bundle) && !readableChatField(element)) {
-          inserted(@"無法確認欄位可安全輸入，文字已保存在歷史");
-          return;
-        }
-        BOOL preferNativePaste = NO;
-        if (SSChatEditor(bundle) ||
-            (probe == kAXErrorSuccess && settable &&
-             ([bundle isEqualToString:@"com.apple.TextEdit"] || SSElectronComposer(bundle)))) {
-          CFTypeRef rawRole = NULL;
-          AXError roleError = AXUIElementCopyAttributeValue(
-              element, kAXRoleAttribute, &rawRole);
-          id role = CFBridgingRelease(rawRole);
-          BOOL knownRole = roleError == kAXErrorSuccess && [role isKindOfClass:NSString.class];
-          if (SSChatEditor(bundle) &&
-              (!knownRole || !SSPreferNativeEditorPaste(bundle, role, YES))) {
-            inserted(@"未確認訊息輸入欄位，文字已保存在歷史");
-            return;
-          }
-          preferNativePaste = knownRole &&
-              SSPreferNativeEditorPaste(bundle, role, CGPreflightPostEventAccess());
-        }
-        if (preferNativePaste || probe == kAXErrorAttributeUnsupported ||
-            (probe == kAXErrorSuccess && !settable)) {
-          if (!CGPreflightPostEventAccess()) {
-            inserted(@"系統未允許模擬鍵盤輸入，文字已保存在歷史");
-            return;
-          }
-          [desk.pasteDelivery
-                sendText:text
-                validate:validate
-                    post:^NSString * {
-                      usedClipboard = YES;
-                      insertedRange = SSInsertedRange(selectionOf(element), text);
-                      NSInteger flags = goOutputFlags();
-                      if (flags >= 0 && !(flags & SSOutputReturn))
-                        SSPrepareCorrection(gen, desk.target, desk.focus, text);
-                      // The AX request can yield to the other application.
-                      NSString *issue = validate();
-                      if (issue)
-                        return issue;
-                      if (!desk.pasteDelivery.ownsStagedText)
-                        return @"剪貼簿已變更，文字已保存在歷史";
-                      return postKey(pid, kVK_ANSI_V, kCGEventFlagMaskCommand)
-                                 ? nil
-                                 : @"無法建立貼上事件";
-                    }
-              completion:verify];
-          return;
-        }
-        NSString *error = validate();
-        if (!error && probe == kAXErrorSuccess) {
-          insertedRange = SSInsertedRange(selectionOf(element), text);
-          SSPrepareCorrection(gen, desk.target, desk.focus, text);
-          error = validate();
-        }
-        if (!error && probe == kAXErrorSuccess &&
-            AXUIElementSetAttributeValue(element, kAXSelectedTextAttribute,
-                                         (__bridge CFStringRef)text) ==
-                kAXErrorSuccess) {
-          verify(nil);
-          return;
-        }
-        SSStopCorrectionForGeneration(gen);
-        inserted(error ?: @"欄位拒絕輸入，文字已保存在歷史");
+            if (issue) return issue;
+            if (!desk.pasteDelivery.ownsStagedText)
+              return @"剪貼簿已變更，文字已保存在歷史";
+            if (IsSecureEventInputEnabled() || !CGPreflightPostEventAccess())
+              return @"輸入權限或安全輸入狀態已變更，已略過貼上";
+            if (modifiersHeld())
+              return @"修飾鍵狀態已變更，請檢查後重新貼上";
+            posted = SSPostPaste(^(CGEventRef event) { CGEventPostToPid(pid, event); });
+            return posted ? nil : @"無法建立貼上事件";
+          } observeRead:observe completion:^(NSString *failure) {
+            boardReason = desk.pasteDelivery.failureReason;
+            SSOutputDone verified = ^(NSString *issue) {
+              if (!manual) {
+                if (issue) SSStopCorrectionForGeneration(gen);
+                else {
+                  desk.verifiedInputGeneration = gen;
+                  SSConfirmCorrection(gen, NO);
+                }
+              }
+              inserted(issue);
+            };
+            // A failed snapshot precedes clipboard mutation and dispatch.
+            // Only a writable, still-focused original editor with an empty
+            // selection is eligible. Never fall through from a posted chord.
+            if (failure && desk.pasteDelivery.snapshotUnavailable && !windowOnly &&
+                !posted && window && [stage isEqual:@"clipboard"] &&
+                ([role isEqual:@"AXTextArea"] || [role isEqual:@"AXTextField"])) {
+              stage = @"directCheck";
+              Boolean writable = false;
+              NSRange caret = selectionOf(field);
+              NSRange range = SSInsertedRange(caret, text);
+              if (range.location != NSNotFound && caret.length == 0 &&
+                  AXUIElementIsAttributeSettable(field, kAXSelectedTextAttribute, &writable) == kAXErrorSuccess &&
+                  writable && [role isEqual:editorRole(original)] && safeTextField(field) &&
+                  [window isEqual:elementForPID((AXUIElementRef)CFRetain(field), kAXWindowAttribute, pid, NULL)] &&
+                  NSEqualRanges(caret, selectionOf(field)) && !validate() &&
+                  !modifiersHeld() && !IsSecureEventInputEnabled() && CGPreflightPostEventAccess()) {
+                direct = YES;
+                stage = @"directWrite";
+                AXError result = AXUIElementSetAttributeValue(field, kAXSelectedTextAttribute,
+                                                               (__bridge CFStringRef)text);
+                if (result != kAXErrorSuccess) {
+                  verified(@"未確認直接輸入，請檢查原欄位，文字已保存在歷史");
+                  return;
+                }
+                stage = @"receipt";
+                SSAwaitReceipt(^SSReceipt(NSString **issue) {
+                  return fieldReceipt(field, range, text, validate, NO, issue);
+                }, NO, NO, verified);
+                return;
+              }
+            }
+            if (failure) {
+              verified(failure);
+              return;
+            }
+            if (windowOnly) {
+              // A clipboard read may come from a manager, not the editor.
+              // Never retry, send Return, learn corrections or report verified.
+              stage = @"unverified";
+              inserted(clipboardRead ? @"已送出貼上，無法確認欄位內容，請檢查原視窗"
+                                     : @"未偵測到剪貼簿讀取，請檢查原視窗，文字已保存在歷史");
+              return;
+            }
+            stage = @"receipt";
+            // A receiver may change the pasteboard while consuming the paste.
+            // Only the original field's exact range and caret prove receipt.
+            // Clipboard ownership is still mandatory for Return and restore.
+            NSInteger flags = goOutputFlags();
+            SSAwaitReceipt(^SSReceipt(NSString **issue) {
+              return fieldReceipt(field, insertedRange, text, validate, awaitingFirstCaret, issue);
+            }, YES, !manual && flags >= 0 && (flags & SSOutputReturn), verified);
+          }];
+        });
       },
       ^NSString * {
-        if (usedClipboard && !desk.pasteDelivery.ownsStagedText)
+        stage = @"return";
+        if (manual || windowOnly || direct || !desk.pasteDelivery.ownsStagedText)
           return @"剪貼簿已變更，已略過 Enter";
         NSString *issue = nil;
-        if (fieldReceipt((__bridge AXUIElementRef)desk.focus, insertedRange,
-                         text, target, &issue) != SSReceiptConfirmed)
+        if (fieldReceipt(field, insertedRange, text, target, NO, &issue) != SSReceiptConfirmed)
           return @"無法確認原欄位內容，已略過 Enter";
         NSInteger flags = goOutputFlags();
-        if (flags < 0)
-          return @"無法讀取設定，已略過 Enter";
-        if (!(flags & SSOutputReturn) || !(flags & SSOutputPaste))
-          return nil;
+        if (flags < 0) return @"無法讀取設定，已略過 Enter";
+        if (!(flags & SSOutputReturn) || !(flags & SSOutputPaste)) return nil;
         issue = target();
-        if (issue)
-          return [@"已略過 Enter · " stringByAppendingString:issue];
-        if (usedClipboard && !desk.pasteDelivery.ownsStagedText)
-          return @"剪貼簿已變更，已略過 Enter";
-        if (!CGPreflightPostEventAccess())
-          return @"系統未允許模擬鍵盤輸入，已略過 Enter";
+        if (issue) return [@"已略過 Enter · " stringByAppendingString:issue];
+        if (!desk.pasteDelivery.ownsStagedText || modifiersHeld() || IsSecureEventInputEnabled() ||
+            !CGPreflightPostEventAccess())
+          return @"輸入狀態已變更，已略過 Enter";
         SSStopCorrectionForGeneration(gen);
         return postKey(pid, kVK_Return, 0) ? nil : @"無法建立 Enter 事件";
-      },
-      complete);
+      }, finish);
 }
 // AppKit runs a modal loop while NSTerminateLater is outstanding. Service
 // pending delivery checks and the quit reply there as well as in normal mode.
@@ -1526,7 +1795,7 @@ int nativeBaseline(long long gen, char *s, size_t length, char **message) {
     __block NSString *issue = nil;
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     onMainRunLoop(^{
-      insertText(gen, text, ^(NSString *error) {
+      insertText(gen, text, nil, nil, ^(NSString *error) {
         issue = error;
         dispatch_semaphore_signal(done);
       });
@@ -1556,10 +1825,13 @@ void nativeFinish(long long gen, char *s, size_t length, int paste,
         nativeStatus((char *)state.UTF8String, 0);
         desk.target = nil;
         desk.focus = nil;
+        desk.recordingWindow = nil;
+        desk.recordingUnpublished = NO;
+        desk.recordingSecure = NO;
         goReleased(gen);
       };
       if (paste)
-        insertText(gen, text, finish);
+        insertText(gen, text, nil, nil, finish);
       else
         finish(nil);
     });

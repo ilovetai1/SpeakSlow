@@ -64,6 +64,9 @@ BOOL SSCopyAccelerator(NSString *accelerator, UInt32 *code, UInt32 *mods) {
     mask |= flag.unsignedIntValue;
   }
   NSString *key = parts.lastObject;
+  // Leave Copy and Arc’s Copy URL to the foreground application.
+  if (mask == (cmdKey | shiftKey) && [key isEqual:@"C"])
+    return NO;
   if (mask == cmdKey &&
       [@[ @"C", @"V", @"X", @"A", @"Z", @"Y", @"S", @"W", @"Q" ]
           containsObject:key])

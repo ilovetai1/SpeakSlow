@@ -117,7 +117,7 @@ static NSButton *tool(NSView *view, id target, SEL action, NSString *title, NSSt
 
 @implementation SSControlsView {
   NSTextField *_statusLabel, *_placeholder, *_uses, *_characters;
-  NSButton *_copy;
+  NSButton *_copy, *_paste;
   NSTextView *_body;
   SSWaveButton *_wave;
 }
@@ -141,6 +141,9 @@ static NSButton *tool(NSView *view, id target, SEL action, NSString *title, NSSt
   [self addSubview:icon];
   NSTextField *title = label(self,@"聲聲慢",NSMakeRect(45,19,80,24),16,NSFontWeightRegular,tone(0x111827,0xf3f4f6));
   title.font = [NSFont fontWithName:@"GenWanMin2TC-M" size:17] ?: title.font;
+  _paste = tool(self,target,@selector(pasteResult:),@"重新貼上本次結果",@"doc.on.clipboard",154,15);
+  _paste.enabled = NO;
+  _paste.hidden = YES;
   _copy = tool(self,target,@selector(copyResult:),@"複製結果",@"doc.on.doc",184,15);
   _copy.enabled = NO;
   _copy.hidden = YES;
@@ -190,8 +193,8 @@ static NSButton *tool(NSView *view, id target, SEL action, NSString *title, NSSt
   _statusLabel.toolTip = status;
 }
 - (void)showResult:(NSString *)text provisional:(BOOL)provisional {
-  _copy.enabled = !provisional && text.length > 0;
-  _copy.hidden = !_copy.enabled;
+  _paste.enabled = _copy.enabled = !provisional && text.length > 0;
+  _paste.hidden = _copy.hidden = !_copy.enabled;
   _placeholder.hidden = text.length > 0;
   self.needsDisplay = YES;
   if (!text.length) {

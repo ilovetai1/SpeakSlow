@@ -57,8 +57,8 @@ int main(int argc, const char **argv) {
           available(keys[1]));
     CHECK(binding.activeIdentifier == 0);
     UInt32 key = 0, mods = 0;
-    CHECK(SSCopyAccelerator(@"CommandOrControl+Shift+C", &key, &mods) &&
-          mods == (cmdKey | shiftKey));
+    CHECK(!SSCopyAccelerator(@"CommandOrControl+Shift+C", &key, &mods));
+    CHECK(!SSCopyAccelerator(@"Shift+Cmd+C", &key, &mods));
     CHECK(SSCopyAccelerator(@"Ctrl+Alt+Right", &key, &mods) &&
           key == kVK_RightArrow && mods == (controlKey | optionKey));
     CHECK(!SSCopyAccelerator(@"Cmd+C", &key, &mods) &&

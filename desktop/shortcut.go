@@ -55,14 +55,18 @@ func (s *store) copyShortcut() (string, bool, error) {
 	if err := s.setting("custom_hotkeys", &keys); err != nil {
 		return "", false, err
 	}
-	key := "CommandOrControl+Shift+C"
+	var key string
 	if value, ok := keys[copyAction]; ok {
 		if err := json.Unmarshal(value, &key); err != nil {
 			return "", false, err
 		}
 	}
-	enabled, err := s.shortcutEnabled(copyAction)
-	return key, enabled, err
+	// A missing switch must never reserve another app's shortcut at launch.
+	var states map[string]json.RawMessage
+	if err := s.setting("hotkey_enabled", &states); err != nil {
+		return "", false, err
+	}
+	return key, key != "" && bytes.Equal(bytes.TrimSpace(states[copyAction]), []byte("true")), nil
 }
 
 func (s *store) saveCopyShortcut(key string, enabled bool) error {

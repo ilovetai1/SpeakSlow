@@ -13,14 +13,23 @@ void SSDeliverDictation(NSInteger (^settings)(void), SSOutputCheck target,
                         void (^insert)(SSOutputCheck, SSOutputDone),
                         SSOutputCheck postReturn, SSOutputDone complete);
 
-// A missing Electron focus may recover while the accessibility tree starts.
+// Wait only while the original target is still eligible. Completion receives
+// nil on cancellation or timeout, including cancellation during an AX call.
 void SSRetryComposerFocus(BOOL (^stillStarting)(void), id (^readFocus)(void),
                           void (^captured)(id));
-BOOL SSChatEditor(NSString *bundle);
-BOOL SSElectronComposer(NSString *bundle);
-BOOL SSPreferNativeEditorPaste(NSString *bundle, NSString *role, BOOL keyboardAllowed);
+// A window query must identify one focused editor, never just a text field.
+// unpublished is true ONLY after a complete search with no specific focus.
+// A partial tree, ambiguous target or focused non-editor must not allow paste.
+id SSFocusedEditorInWindow(id window, NSArray *(^attributes)(id), BOOL *unpublished);
+BOOL SSWebEditorApp(NSString *bundle);
+void SSRequestEditorTree(NSString *bundle, AXError (^request)(NSString *attribute));
+BOOL SSFocusContainer(NSString *role);
+BOOL SSTextEditorRole(NSString *role);
+void SSWaitForModifiers(BOOL (^held)(void), SSOutputCheck validate, SSOutputDone done);
+BOOL SSPostPaste(void (^post)(CGEventRef event));
 
 // AppKit/AX both express text ranges in UTF-16 code units.
+NSRange SSComboSelection(NSRange selection, NSString *bundle, NSNumber *characterCount);
 NSRange SSInsertedRange(NSRange selection, NSString *text);
 BOOL SSFieldReceivedText(NSRange inserted, NSRange selection,
                          NSString *expected, NSString *observed);
