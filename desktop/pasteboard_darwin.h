@@ -11,6 +11,7 @@
 @property(nonatomic, readonly) BOOL snapshotUnavailable;
 @property(nonatomic, readonly) BOOL ownsStagedText;
 // Explicit user copy; returns a user-facing failure or nil on success.
+- (BOOL)copyFallback:(NSString *)text ifUnchangedSince:(NSInteger)change;
 - (NSString *)copyResult:(NSString *)text;
 - (void)sendText:(NSString *)text
         validate:(NSString * (^)(void))validate

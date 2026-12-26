@@ -43,3 +43,5 @@ typedef NS_ENUM(NSInteger, SSReceipt) {
 typedef SSReceipt (^SSReceiptCheck)(NSString **issue);
 void SSAwaitReceipt(SSReceiptCheck read, BOOL clipboard, BOOL wantsReturn,
                     SSOutputDone done);
+
+BOOL SSDeliveryFocusMatches(NSUInteger start, NSUInteger delivery, NSUInteger current, BOOL fieldKnown, BOOL windowKnown, BOOL identityMatches);
