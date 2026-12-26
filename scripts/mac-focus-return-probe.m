@@ -22,7 +22,7 @@ int main(void) {
     NSPasteboard *board = [NSPasteboard pasteboardWithUniqueName];
     SSPasteboardDelivery *delivery = [[SSPasteboardDelivery alloc] initWithBoard:board restoreFailed:^{}];
     NSInteger initial = board.changeCount;
-    NSString *sample = @"自動貼上測試，我現在點cold Dex然後我來點R卡再點回Calle";
+    NSString *sample = @"自動貼上測試：應用程式 A 切換到 B，再回到 A。";
     if ([delivery copyFallback:@"" ifUnchangedSince:initial] || initial != board.changeCount) return 2;
     if (![delivery copyFallback:sample ifUnchangedSince:initial] ||
         ![[board stringForType:NSPasteboardTypeString] isEqual:sample]) return 3;
