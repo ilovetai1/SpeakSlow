@@ -46,7 +46,13 @@ typedef void (^Settled)(BOOL);
 }
 
 - (BOOL)copyFallback:(NSString *)text ifUnchangedSince:(NSInteger)change {
-  return text.length && !_pending && _board.changeCount == change && ![self copyResult:text];
+  if (!text.length || _pending || _board.changeCount != change ||
+      _board.accessBehavior == NSPasteboardAccessBehaviorAlwaysDeny) return NO;
+  NSArray<NSPasteboardItem *> *items = _board.pasteboardItems;
+  if (!items) return NO;
+  for (NSPasteboardItem *item in items)
+    if ([item.types containsObject:@"org.nspasteboard.ConcealedType"]) return NO;
+  return _board.changeCount == change && ![self copyResult:text];
 }
 
 - (NSString *)copyResult:(NSString *)text {
@@ -152,10 +158,24 @@ typedef void (^Settled)(BOOL);
             post:(NSString * (^)(void))post
      observeRead:(void (^)(BOOL))observeRead
       completion:(void (^)(NSString *))completion {
+  [self sendText:text validate:validate post:post observeRead:observeRead
+      retainIfUnchangedSince:nil completion:completion];
+}
+
+- (void)sendText:(NSString *)text
+        validate:(NSString * (^)(void))validate
+            post:(NSString * (^)(void))post
+     observeRead:(void (^)(BOOL))observeRead
+     retainIfUnchangedSince:(NSNumber *)change
+      completion:(void (^)(NSString *))completion {
+  if (!text.length) {
+    completion(@"沒有可輸入的文字");
+    return;
+  }
   if (_pending) {
     [self whenSettled:^(BOOL restored) {
       if (restored)
-        [self sendText:text validate:validate post:post observeRead:observeRead completion:completion];
+        [self sendText:text validate:validate post:post observeRead:observeRead retainIfUnchangedSince:change completion:completion];
       else {
         _failureReason = @"previous-restore";
         _snapshotUnavailable = NO;
@@ -170,12 +190,21 @@ typedef void (^Settled)(BOOL);
   NSString *error = validate();
   if (error) _failureReason = @"target-before-snapshot";
   NSInteger before = _board.changeCount;
+  BOOL retain = change && change.integerValue == before && text.length;
   NSArray *saved = nil;
   if (!error) {
     NSString *snapshotError = nil;
     saved = [self snapshot:&snapshotError];
-    error = saved ? validate() : snapshotError;
-    if (saved && error) _failureReason = @"target-after-snapshot";
+    // The user's requested persistent transcript makes the oversized snapshot
+    // unnecessary only when no newer copy was made and no protected type exists.
+    BOOL oversized = retain && [_failureReason isEqual:@"snapshot-limit"];
+    if (oversized) {
+      _snapshotUnavailable = NO;
+      _failureReason = @"retained-oversize";
+    }
+    error = saved || oversized ? validate() : snapshotError;
+    retain = retain && (saved || oversized);
+    if ((saved || oversized) && error) _failureReason = @"target-after-snapshot";
     if (_board.changeCount != before) {
       _failureReason = @"changed-during-snapshot";
       _snapshotUnavailable = NO;
@@ -188,6 +217,12 @@ typedef void (^Settled)(BOOL);
     return;
   }
 
+  if (_board.changeCount != before) {
+    _failureReason = @"owner-before-stage";
+    completion(@"剪貼簿已變更，文字已保存在歷史");
+    [self settle:YES];
+    return;
+  }
   NSInteger ours = [_board
       prepareForNewContentsWithOptions:NSPasteboardContentsCurrentHostOnly];
   _stagedChangeCount = ours;
@@ -223,7 +258,9 @@ typedef void (^Settled)(BOOL);
     }
   }
   if (error) {
-    BOOL restored = [self restore:saved ownership:ours];
+    BOOL restored = retain && written ? YES : (saved ? [self restore:saved ownership:ours] : NO);
+    if (retain && written && probe && _board.changeCount == ours)
+      restored = [_board setString:text forType:NSPasteboardTypeString];
     completion(error);
     [self settle:restored];
     return;
@@ -235,7 +272,11 @@ typedef void (^Settled)(BOOL);
                                           repeats:NO
                                             block:^(NSTimer *unused) {
                                               BOOL read = probe.requested;
-                                              BOOL restored = [self restore:saved ownership:ours];
+                                              // Materialize promised text before releasing the observer;
+                                              // only replace our own board, never a receiver's newer copy.
+                                              BOOL restored = retain && written ? YES : (saved ? [self restore:saved ownership:ours] : NO);
+                                              if (retain && probe && _board.changeCount == ours)
+                                                restored = [_board setString:text forType:NSPasteboardTypeString];
                                               if (observeRead) {
                                                 observeRead(read);
                                                 completion(restored ? nil : @"無法還原原剪貼簿");

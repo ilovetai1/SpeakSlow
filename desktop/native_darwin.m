@@ -1698,7 +1698,8 @@ static void insertText(long long gen, NSString *text, id manualField, id manualW
               return @"修飾鍵狀態已變更，請檢查後重新貼上";
             posted = SSPostPaste(^(CGEventRef event) { CGEventPostToPid(pid, event); });
             return posted ? nil : @"無法建立貼上事件";
-          } observeRead:observe completion:^(NSString *failure) {
+          } observeRead:observe retainIfUnchangedSince:manual ? nil : @(desk.recordingBoardChange)
+             completion:^(NSString *failure) {
             boardReason = desk.pasteDelivery.failureReason;
             SSOutputDone verified = ^(NSString *issue) {
               if (!manual) {

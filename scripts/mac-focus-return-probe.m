@@ -50,7 +50,59 @@ int main(void) {
         [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:.01]];
       if (!done || delivery.pending || returns || posts!=(scenario==0) || rejected!=(scenario!=0)) return 5;
     }
+    // A new transcript may replace a pre-existing large board only at
+    // the recording's exact change count. Recreate the production limit.
+    for (int scenario=0; scenario<4; scenario++) {
+      [board clearContents];
+      NSPasteboardItem *item=[NSPasteboardItem new];
+      [item setData:[NSMutableData dataWithLength:8*1024*1024+1] forType:
+        scenario==2 ? @"org.nspasteboard.ConcealedType" : @"com.speakslow.synthetic-large"];
+      [board writeObjects:@[item]];
+      NSInteger count=board.changeCount;
+      __block BOOL done=NO,rejected=NO;
+      __block int posts=0;
+      [delivery sendText:sample validate:^NSString *{return nil;}
+         post:^NSString *{ posts++; if (scenario==3) {
+           [board clearContents]; [board setString:@"new copy" forType:NSPasteboardTypeString]; }
+           return nil;
+         } observeRead:nil retainIfUnchangedSince:@(count-(scenario==1))
+         completion:^(NSString *err){done=YES;rejected=err!=nil;}];
+      NSDate *deadline=[NSDate dateWithTimeIntervalSinceNow:2];
+      while ((!done || delivery.pending) && deadline.timeIntervalSinceNow>0)
+        [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:.01]];
+      if (!done || delivery.pending || posts!=(scenario==0 || scenario==3) ||
+          rejected!=(scenario==1 || scenario==2)) return 6;
+      if (scenario==0 && ![[board stringForType:NSPasteboardTypeString] isEqual:sample]) return 7;
+      if ((scenario==1 || scenario==2) && board.changeCount!=count) return 8;
+      if (scenario==3 && ![[board stringForType:NSPasteboardTypeString] isEqual:@"new copy"]) return 9;
+    }
+    // Normal input stays available for manual paste. Cancellation/empty text
+    // before staging and protected clipboard-only fallback leave the board alone.
+    for (int scenario=0; scenario<4; scenario++) {
+      [board clearContents];
+      NSPasteboardItem *item=[NSPasteboardItem new];
+      [item setString:@"old copy" forType:NSPasteboardTypeString];
+      if (scenario==3) [item setString:@"marker" forType:@"org.nspasteboard.ConcealedType"];
+      [board writeObjects:@[item]];
+      NSInteger count=board.changeCount;
+      __block BOOL done=NO,rejected=NO;
+      __block int posts=0;
+      if (scenario==3) {
+        if ([delivery copyFallback:sample ifUnchangedSince:count] || board.changeCount!=count) return 10;
+        continue;
+      }
+      [delivery sendText:scenario==2?@"":sample validate:^NSString *{return scenario==1?@"cancelled":nil;}
+         post:^NSString *{ posts++; return nil; }
+         observeRead:nil retainIfUnchangedSince:@(count)
+         completion:^(NSString *err){done=YES;rejected=err!=nil;}];
+      NSDate *deadline=[NSDate dateWithTimeIntervalSinceNow:2];
+      while ((!done || delivery.pending) && deadline.timeIntervalSinceNow>0)
+        [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:.01]];
+      if (!done || delivery.pending || posts!=(scenario==0) || rejected!=(scenario!=0)) return 11;
+      if (scenario==0 && ![[board stringForType:NSPasteboardTypeString] isEqual:sample]) return 12;
+      if (scenario!=0 && board.changeCount!=count) return 13;
+    }
     [board releaseGlobally];
-    puts("8 focus guard cases + 3 private clipboard + 3 native delivery cases passed"); return 0;
+    puts("8 focus guard cases + 3 private clipboard + 3 native delivery + 4 oversized board + 4 retention/cancellation cases passed"); return 0;
   }
 }

@@ -24,5 +24,13 @@
             post:(NSString * (^)(void))post
      observeRead:(void (^)(BOOL read))observeRead
       completion:(void (^)(NSString *error))completion;
+// A recording may retain its transcript only if the board is unchanged
+// since capture. nil preserves the original snapshot/restore policy.
+- (void)sendText:(NSString *)text
+        validate:(NSString * (^)(void))validate
+            post:(NSString * (^)(void))post
+     observeRead:(void (^)(BOOL read))observeRead
+     retainIfUnchangedSince:(NSNumber *)change
+      completion:(void (^)(NSString *error))completion;
 - (void)whenSettled:(void (^)(BOOL restored))callback;
 @end
