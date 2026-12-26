@@ -45,6 +45,10 @@ typedef void (^Settled)(BOOL);
   return _pending && _board.changeCount == _stagedChangeCount;
 }
 
+- (BOOL)copyFallback:(NSString *)text ifUnchangedSince:(NSInteger)change {
+  return text.length && !_pending && _board.changeCount == change && ![self copyResult:text];
+}
+
 - (NSString *)copyResult:(NSString *)text {
   if (!text.length)
     return @"目前沒有可複製的辨識結果";

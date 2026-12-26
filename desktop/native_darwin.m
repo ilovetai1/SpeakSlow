@@ -120,6 +120,7 @@ static void setOption(NSString *key, NSString *v) {
 @property NSString *focusFailure;
 @property NSUInteger activationCount;
 @property NSUInteger recordingActivation;
+@property NSInteger recordingBoardChange;
 @property id recordingWindow;
 @property BOOL recordingUnpublished;
 @property BOOL recordingSecure;
@@ -1161,6 +1162,7 @@ static NSArray<AVCaptureDevice *> *devices(void) {
     NSUInteger activation = self.activationCount;
     prepareComposer(front, NO);
     self.recordingActivation = activation;
+    self.recordingBoardChange = NSPasteboard.generalPasteboard.changeCount;
     self.recordingWindow = focusedWindow(front.processIdentifier);
     BOOL unpublished = NO;
     self.focus = focused(front, nil, &unpublished);
@@ -1583,7 +1585,8 @@ static void insertText(long long gen, NSString *text, id manualField, id manualW
   NSRunningApplication *app = manual ? NSWorkspace.sharedWorkspace.frontmostApplication : desk.target;
   id original = manual ? manualField : desk.focus;
   pid_t pid = app.processIdentifier;
-  NSUInteger activation = manual ? desk.activationCount : desk.recordingActivation;
+  NSUInteger activation = desk.activationCount;
+  NSUInteger startActivation = manual ? activation : desk.recordingActivation;
   id window = manual ? manualWindow : desk.recordingWindow;
   // A known editor never downgrades to window-only delivery after losing focus.
   BOOL windowOnly = !original && window && (manual || desk.recordingUnpublished);
@@ -1597,6 +1600,16 @@ static void insertText(long long gen, NSString *text, id manualField, id manualW
            app.bundleIdentifier ?: @"unknown", role, direct ? @"ax-selection" : @"cmd-v",
            manual, stage, posted, !issue && (posted || direct), windowOnly,
            windowOnly && posted ? (int)clipboardRead : -1, boardReason);
+    // Clipboard-only recovery for a switched-away target. Never overwrite a copy
+    // made since recording began, retry an insertion, or copy on cancel/secure input.
+    NSInteger fallbackFlags = issue && !manual ? goOutputFlags() : 0;
+    if (issue && !manual && !posted && !direct && [stage isEqual:@"focus"] &&
+        startActivation != activation && goDelivery(gen) && !desk.terminating &&
+        !desk.recordingSecure && !IsSecureEventInputEnabled() && text.length &&
+        AXIsProcessTrusted() && (fallbackFlags >= 0 && (fallbackFlags & SSOutputPaste)) &&
+        [desk.pasteDelivery copyFallback:text ifUnchangedSince:desk.recordingBoardChange]) {
+      issue = @"未貼入原欄位；辨識文字已複製，可手動貼上";
+    }
     complete(issue);
   };
   SSOutputCheck target = ^NSString * {
@@ -1615,7 +1628,7 @@ static void insertText(long long gen, NSString *text, id manualField, id manualW
     id now = focused(app, original, &unpublished);
     BOOL same = windowOnly ? (unpublished && !now && [window isEqual:focusedWindow(pid)])
                            : (now && [original isEqual:now]);
-    if (!same || IsSecureEventInputEnabled() || desk.activationCount != activation ||
+    if (!SSDeliveryFocusMatches(startActivation, activation, desk.activationCount, original != nil, window != nil, same) || IsSecureEventInputEnabled() ||
         NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != pid)
       return @"無法確認仍是原輸入欄位，文字已保存在歷史";
     return nil;
@@ -1626,7 +1639,7 @@ static void insertText(long long gen, NSString *text, id manualField, id manualW
   SSDeliverDictation(
       ^NSInteger {
         NSInteger flags = manual ? SSOutputPaste : goOutputFlags();
-        return (windowOnly || direct) && flags >= 0 ? flags & ~SSOutputReturn : flags;
+        return (windowOnly || direct || startActivation != activation) && flags >= 0 ? flags & ~SSOutputReturn : flags;
       },
       target,
       ^(SSOutputCheck validate, SSOutputDone inserted) {

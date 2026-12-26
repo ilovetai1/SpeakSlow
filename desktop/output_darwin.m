@@ -233,3 +233,11 @@ void SSAwaitReceipt(SSReceiptCheck read, BOOL clipboard, BOOL wantsReturn,
                     SSOutputDone done) {
   checkReceipt(read, clipboard, wantsReturn, done, 0);
 }
+
+BOOL SSDeliveryFocusMatches(NSUInteger start, NSUInteger delivery, NSUInteger current,
+                            BOOL fieldKnown, BOOL windowKnown, BOOL identityMatches) {
+  // A switch during delivery invalidates this entire attempt. An earlier
+  // switch is harmless only when both original field AND window are known.
+  return identityMatches && current == delivery &&
+         (start == delivery || (fieldKnown && windowKnown));
+}
