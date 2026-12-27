@@ -26,7 +26,8 @@
 - 更新或重新安装时直接替换旧的 `/Applications/SpeakSlow.app`；不得建立或保留 `SpeakSlow.app.backup-*`、`.old`、带时间戳或编号的旧应用程式副本。
 - 安装完成后必须检查 `/Applications`，确认只剩 `/Applications/SpeakSlow.app`，并永久删除此次操作产生的旧应用程式档案。
 - 本机安装统一使用 `npm run install:mac`（完整重建与 ad-hoc 安装用 `npm run build:install:mac`）；签章、替换、项目内 `.app` 清理与失败处理见 `scripts/install-mac.mjs`，安装步骤见 `README.md` 的「macOS 本機開發安裝」。
-- 安装验收须同时扫描项目目录及 Spotlight：项目内不得留下完整 `SpeakSlow.app`；保留 DMG／ZIP 安装档。只有新安装副本验证通过后才删除建置副本，失败时保留来源并明确报错。
+- 本機保留政策：新版本簽章、啟動、版本及遠端 Git commit 驗證通過後，僅保留目前安裝版本；盤點專案及相關 Git worktree 的 `out/`，清除已確認過時、未追蹤、無執行中工作依賴且可重建的 App、候選 App、DMG／ZIP／PKG、歷史編譯、測試暫存與可重新下載的快取，不保留歷史回退包。記錄實際釋放容量。失敗時只暫留必要驗收產物；保留使用者資料、Git 歷史、未提交／未推送或獨有證據、必要模型及工具鏈（包括仍在使用的 `out/` 內容）。
+- 回滾：從 Git 的確切已知良好 commit 或 tag，依該版本的建置文件、相符工具鏈及既有簽署要求重新編譯、安裝與驗收；2.x Electron 和 3.x Go/AppKit 使用各自版本對應的建置流程，不可混用。此政策只管理本機產物，不刪除正式遠端 Release 或 Git 歷史。
 
 ## 关键架构模式
 
