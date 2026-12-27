@@ -26,7 +26,7 @@
 - 更新或重新安装时直接替换旧的 `/Applications/SpeakSlow.app`；不得建立或保留 `SpeakSlow.app.backup-*`、`.old`、带时间戳或编号的旧应用程式副本。
 - 安装完成后必须检查 `/Applications`，确认只剩 `/Applications/SpeakSlow.app`，并永久删除此次操作产生的旧应用程式档案。
 - 本机安装统一使用 `npm run install:mac`（完整重建与 ad-hoc 安装用 `npm run build:install:mac`）；签章、替换、项目内 `.app` 清理与失败处理见 `scripts/install-mac.mjs`，安装步骤见 `README.md` 的「macOS 本機開發安裝」。
-- 安裝驗收須掃描 `/Applications`、專案及相關 Git worktree 的建置輸出；新版本簽章、啟動、版本及遠端 Git commit 均驗證通過後，只保留目前版本，清除已確認為舊版且未追蹤、未執行的 App、候選 App、DMG／ZIP／PKG，禁止留舊版回退包。需回滾時從 Git 的確切 commit 或 tag 重建簽署，不以保留舊二進位作回滾。失敗時保留尚需查驗的成品，修復或驗收後清除，不刪使用者資料、Git 歷史、模型與必要工具鏈。
+- 安裝驗收須掃描 `/Applications`、專案及相關 Git worktree 的建置輸出；新版本簽章、啟動、版本及遠端 Git commit 均驗證通過後，只保留目前版本，清除已確認為舊版且未追蹤、未執行的 App、候選 App、DMG／ZIP／PKG，禁止留舊版回退包。需回滾時從 Git 的確切 commit 或 tag 重建簽署，不以保留舊二進位作回滾。 每次建置或更新完成後，盤點所有相關 worktree 的 `out/`，清除已驗收、可重建且無執行中工作依賴的歷史編譯、測試暫存與可重新下載的快取；不得累積每次建置的副本。驗收需記錄實際釋放容量，遇到未提交、未推送、獨有測試證據或非本次核准範圍則保留。失敗時保留尚需查驗的成品，修復或驗收後清除，不刪使用者資料、Git 歷史、模型與必要工具鏈。
 
 ## 关键架构模式
 
